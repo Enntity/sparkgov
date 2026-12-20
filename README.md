@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 <p align="center">
   <img src="docs/assets/banner.png" alt="SparkGov v0.1.1. GB10 Dynamic Boost & Thermal Governor for NVIDIA DGX Spark. 20 Hz NVML, ACPI TSOC, schedutil, fail-safe." width="100%">
 </p>
@@ -6,7 +6,7 @@
 # SparkGov
 
 [![CI](https://github.com/Enntity/sparkgov/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Enntity/sparkgov/actions/workflows/ci.yml)
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 **Dynamic closed-loop GPU boost, power, and thermal governor for NVIDIA DGX Spark (GB10).**
 
@@ -42,7 +42,7 @@ sparkgov watch
 3. **Sensor-paced steady-state cruise.** On GB10, `nvmlDeviceGetPowerUsage()` refreshes roughly every `0.7–1.0 s`. Normal step-downs pace at `0.90 s` after a bumpless transfer from the live SM clock, avoiding multi-step overshoot on stale power samples.
 4. **50 ms hardware tripwire.** If NVML sets `HwThermalSlowdown (0x40)` or `HwPowerBrake (0x80)`, or `TSOC` hits `tz_panic_c` (`94.5 °C` in `balanced`), `sparkgov` clamps to `safe_clamp_mhz` (`2,205 MHz`) on the same 50 ms tick with a 10 s hold before ramping back up. Single-tick idle P-state `HwSlowdown (0x08)` transitions are ignored.
 5. **Active-latency + idle-cool CPU management.** Stock DGX Spark images pin all 10 Cortex-X925 P-cores at `3.9 GHz` under `performance`, driving idle `TSOC` up to `57 °C`; conversely, static `schedutil` lets P-cores drop to `338 MHz` during 20–30 ms GPU decode waits, adding inter-step wakeup stalls. `sparkgov` switches CPUs to `performance` immediately when the GPU is active (`gpu_util > 5%` or `> 22 W`), caps X925 max frequency (`3.0 GHz` warm above `76 W`/`82 °C`, `2.6 GHz` + `schedutil` hot), and drops back to `schedutil` after 3 s of GPU idle.
-6. **Optional EC fan floor.** If `dgx_ec_fan_control` is loaded (on EC `0x03000508`), `sparkgov` auto-detects its cooling device and pre-ramps the fan floor before the chassis heat-soaks. If absent, fan management is skipped cleanly.
+6. **Optional EC fan floor.** If [`dgx_ec_fan_control`](https://github.com/christopherowen/dgx-spark-fan-control) is loaded (on EC `0x03000508`), `sparkgov` auto-detects its cooling device and pre-ramps the fan floor before the chassis heat-soaks. If absent, fan management is skipped cleanly.
 7. **Self-healing singleton.** A PID lockfile (`/run/sparkgov/sparkgov.pid`) prevents two instances from fighting over NVML, and the daemon re-asserts its active clock target every 15 s in case an external command modifies `-lgc`.
 
 ## Profiles
@@ -75,7 +75,7 @@ Idle `TSOC` on the same unit dropped from `57.2 °C` to `50.7–51.8 °C` after 
 `sparkgov status` inspects SMBIOS and ESRT entries and flags two known DGX Spark firmware states:
 
 - **BIOS `5.36_0ACUM018` (`2025-08-06`):** Earlier factory build that has shown larger `TSOC - GPU` deltas (`+15–17 °C`) under sustained load. Use `conservative` unless airflow is upgraded.
-- **EC `0x03000d07`:** Community teardowns report more conservative fan ramping and read-only lockout of host ARM FF-A fan-floor commands compared to `0x03000508`. `sparkgov` still regulates GPU clocks and CPUs normally on `0x03000d07`, but cannot override the internal blower floor.
+- **EC `0x03000d07`:** [`dgx-spark-fan-control`](https://github.com/christopherowen/dgx-spark-fan-control) documentation and community reports note more conservative fan ramping and read-only lockout of host ARM FF-A fan-floor commands compared to `0x03000508`. `sparkgov` still regulates GPU clocks and CPUs normally on `0x03000d07`, but cannot override the internal blower floor.
 
 ## Replay, dry-run, and validation
 
@@ -115,6 +115,10 @@ While active, `sparkgov` atomically writes `/run/sparkgov/status.json` every sec
 - Cannot change the GB10's internal EC fan curve on EC `0x03000d07` or fix defective thermal interface contact; a unit that still trips on `conservative` needs airflow or RMA.
 - For public [SparkModelBench](https://github.com/Enntity/sparkmodelbench) submissions, report `sparkgov` activity transparently in run notes (`clamp_events`, `time_capped_s`, `min_applied_cap_mhz`) whenever clocks are dynamically regulated.
 
+## Credits
+
+- Optional EC fan-floor integration targets the cooling device exposed by [`christopherowen/dgx-spark-fan-control`](https://github.com/christopherowen/dgx-spark-fan-control) (`dgx_ec_fan_control`). `sparkgov` does not bundle or redistribute that driver.
+
 ## License
 
-AGPL-3.0-only. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE).
