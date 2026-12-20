@@ -230,10 +230,17 @@ impl Governor {
     /// Perform bumpless transfer when first clamping down from a high/unlocked ceiling so the
     /// governor immediately engages the actual live SM clock without overshooting GB10's ~60-80 MHz
     /// `-lgc` ceiling-to-SM offset.
-    fn bumpless_seed(&mut self, live_sm_mhz: u32) {
-        if live_sm_mhz >= self.cfg.floor_clock_mhz && live_sm_mhz + 120 < self.ceiling_mhz {
+    ///
+    /// Ignores low-power / idle P-state clock dips between requests and never seeds below
+    /// `safe_clamp_mhz` so a transient lane gap cannot trap a node below the static-cap floor.
+    fn bumpless_seed(&mut self, live_sm_mhz: u32, gpu_util_pct: u32, power_w: f64) {
+        if gpu_util_pct < 50 || power_w < 45.0 {
+            return;
+        }
+        let min_seed = self.cfg.safe_clamp_mhz;
+        if live_sm_mhz >= min_seed && live_sm_mhz + 120 < self.ceiling_mhz {
             let seeded = self.quantize_down(live_sm_mhz.saturating_add(60));
-            self.ceiling_mhz = seeded.clamp(self.cfg.floor_clock_mhz, self.full_ceiling_mhz);
+            self.ceiling_mhz = seeded.clamp(min_seed, self.full_ceiling_mhz);
         }
     }
 
@@ -297,7 +304,8 @@ impl Governor {
         let hard_hw_trip =
             (sample.event_reasons & (REASON_HW_THERMAL_SLOWDOWN | REASON_HW_POWER_BRAKE)) != 0;
         let loaded_hw_slowdown = (sample.event_reasons & REASON_HW_SLOWDOWN) != 0
-            && (sample.power_w >= 50.0 || sample.gpu_temp_c >= 72.0 || sample.tz_max_c >= 85.0);
+            && sample.gpu_util_pct >= 50
+            && sample.power_w >= 55.0;
         if loaded_hw_slowdown {
             self.hw_slowdown_streak = self.hw_slowdown_streak.saturating_add(1);
         } else {
@@ -338,13 +346,13 @@ impl Governor {
         let reason: &'static str;
 
         if sample.tz_max_c >= self.cfg.tz_emergency_c {
-            self.bumpless_seed(sample.sm_clock_mhz);
+            self.bumpless_seed(sample.sm_clock_mhz, sample.gpu_util_pct, sample.power_w);
             self.step_down_accum_s += dt;
             let clamp_target = self.ceiling_mhz.min(self.cfg.safe_clamp_mhz);
             if self.ceiling_mhz > clamp_target {
                 self.ceiling_mhz = clamp_target;
                 self.step_down_accum_s = 0.0;
-            } else if self.step_down_accum_s >= 0.25 {
+            } else if self.step_down_accum_s >= 0.50 {
                 let next = self.ceiling_mhz.saturating_sub(self.cfg.step_down_mhz);
                 self.ceiling_mhz = self.quantize_down(next).max(self.cfg.floor_clock_mhz);
                 self.step_down_accum_s = 0.0;
@@ -359,17 +367,24 @@ impl Governor {
             || sample.gpu_temp_c >= self.cfg.gpu_panic_c
         {
             self.stats.panic_events += 1;
-            self.bumpless_seed(sample.sm_clock_mhz);
-            let target = self
-                .ceiling_mhz
-                .saturating_sub(self.cfg.step_down_mhz * 2)
-                .min(self.cfg.safe_clamp_mhz);
-            self.ceiling_mhz = self
-                .quantize_down(target)
-                .clamp(self.cfg.floor_clock_mhz, self.cfg.safe_clamp_mhz);
+            // Snap immediately to safe_clamp_mhz on first trip (50 ms tripwire), then pace any
+            // further reduction below safe_clamp_mhz on step_down_cadence_s so a 1 s NVML sensor
+            // hold cannot hammer the ceiling to floor_clock_mhz in 300 ms.
+            if self.ceiling_mhz > self.cfg.safe_clamp_mhz {
+                self.ceiling_mhz = self.cfg.safe_clamp_mhz;
+                self.step_down_accum_s = 0.0;
+            } else if hard_hw_trip || sample.tz_max_c >= self.cfg.tz_panic_c {
+                self.step_down_accum_s += dt;
+                if self.step_down_accum_s >= self.cfg.step_down_cadence_s {
+                    let next = self.ceiling_mhz.saturating_sub(self.cfg.step_down_mhz);
+                    self.ceiling_mhz = self
+                        .quantize_down(next)
+                        .clamp(self.cfg.floor_clock_mhz, self.cfg.safe_clamp_mhz);
+                    self.step_down_accum_s = 0.0;
+                }
+            }
             self.hold_remaining_s = self.cfg.panic_cooldown_s;
             self.ramp_up_accum_s = 0.0;
-            self.step_down_accum_s = 0.0;
             state = ControlState::PanicClamp;
             reason = if hw_trip {
                 "hw_throttle_trip"
@@ -384,8 +399,9 @@ impl Governor {
             let over_burst_cap = sample.power_w > self.cfg.burst_max_w;
             let over_power_steady =
                 self.power_ema_w > self.cfg.power_target_w && self.burst_joules <= 0.0;
-            let over_tz_target =
-                sample.tz_max_c >= self.cfg.tz_target_c || tz_pred >= self.cfg.tz_target_c + 1.0;
+            let over_tz_target = (sample.tz_max_c >= self.cfg.tz_target_c
+                || tz_pred >= self.cfg.tz_target_c + 1.0)
+                && (self.power_ema_w >= 55.0 || sample.power_w >= 60.0);
             let over_tz_soft =
                 sample.tz_max_c >= self.cfg.tz_soft_c || tz_pred >= self.cfg.tz_soft_c + 1.5;
             let over_gpu_soft = sample.gpu_temp_c >= self.cfg.gpu_soft_c;
@@ -398,7 +414,7 @@ impl Governor {
                 || (over_gpu_soft && self.power_ema_w > self.cfg.power_release_w);
 
             if need_step_down {
-                self.bumpless_seed(sample.sm_clock_mhz);
+                self.bumpless_seed(sample.sm_clock_mhz, sample.gpu_util_pct, sample.power_w);
                 self.step_down_accum_s += dt;
                 // Cadence matched to GB10 NVML ~0.8-1.0s power refresh window to avoid blind multi-step overshoot.
                 let cadence_s = if over_tz_target {
@@ -406,6 +422,9 @@ impl Governor {
                 } else {
                     self.cfg.step_down_cadence_s
                 };
+                // Normal regulation never lowers clocks below safe_clamp_mhz (static 2,200 MHz
+                // equivalent); only Emergency or persistent PanicClamp walks below safe_clamp_mhz.
+                let reg_floor = self.cfg.safe_clamp_mhz.min(self.ceiling_mhz);
                 // Immediately step on first entry from unlocked, then pace at cadence_s.
                 if !self.was_capped || self.step_down_accum_s >= cadence_s {
                     let mult = if over_power_hard && (sample.power_w - self.cfg.power_hard_w) > 4.0
@@ -418,7 +437,7 @@ impl Governor {
                     let next = self.ceiling_mhz.saturating_sub(drop);
                     self.ceiling_mhz = self
                         .quantize_down(next)
-                        .clamp(self.cfg.floor_clock_mhz, self.full_ceiling_mhz);
+                        .clamp(reg_floor, self.full_ceiling_mhz);
                     self.step_down_accum_s = 0.0;
                 }
                 self.hold_remaining_s = self.hold_remaining_s.max(self.cfg.step_down_hold_s);
@@ -447,16 +466,32 @@ impl Governor {
             } else {
                 // Within safe envelope; decide whether to hold or patiently ramp back up.
                 self.step_down_accum_s = 0.0;
-                let clear_to_ramp = self.hold_remaining_s <= 0.0
-                    && !sw_thermal
-                    && self.power_ema_w <= self.cfg.power_release_w
+                let steady_clear = self.power_ema_w <= self.cfg.power_release_w
                     && sample.power_w <= self.cfg.power_target_w
                     && sample.tz_max_c <= self.cfg.tz_release_c
                     && tz_pred <= self.cfg.tz_soft_c
                     && sample.gpu_temp_c <= self.cfg.gpu_release_c;
+                // Low-power workloads (e.g. 30-55 W decode / C4 / C8) carry no EC power-off risk
+                // while safely below thermal target/panic; release hysteresis so decode never stays
+                // trapped below stock boost after a prefill burst.
+                let low_power_safe = self.power_ema_w <= 62.0
+                    && sample.power_w <= 68.0
+                    && sample.tz_max_c <= self.cfg.tz_target_c - 1.5
+                    && sample.gpu_temp_c <= self.cfg.gpu_soft_c;
+                let recover_to_safe = self.ceiling_mhz < self.cfg.safe_clamp_mhz
+                    && sample.tz_max_c <= self.cfg.tz_panic_c - 2.0
+                    && sample.gpu_temp_c <= self.cfg.gpu_soft_c;
+                let clear_to_ramp = self.hold_remaining_s <= 0.0
+                    && !sw_thermal
+                    && (steady_clear || low_power_safe || recover_to_safe);
 
                 if self.ceiling_mhz < self.full_ceiling_mhz {
                     if clear_to_ramp {
+                        let ramp_cap = if !steady_clear && !low_power_safe && recover_to_safe {
+                            self.cfg.safe_clamp_mhz
+                        } else {
+                            self.full_ceiling_mhz
+                        };
                         let cool_idle = self.power_ema_w < 40.0 && sample.tz_max_c < 78.0;
                         let interval = if cool_idle {
                             (self.cfg.ramp_up_interval_s * 0.75).max(0.25)
@@ -472,10 +507,13 @@ impl Governor {
                             };
                             let mut next = self
                                 .quantize_up(self.ceiling_mhz.saturating_add(step_up))
-                                .min(self.full_ceiling_mhz);
+                                .min(ramp_cap);
                             // Snap straight to Unlocked once past GB10's natural boost knee (avoids
                             // crawling slowly through 2670..3003 MHz dead air).
-                            if self.cfg.peak_cap_mhz.is_none() && next >= self.cfg.snap_unlock_mhz {
+                            if self.cfg.peak_cap_mhz.is_none()
+                                && ramp_cap >= self.full_ceiling_mhz
+                                && next >= self.cfg.snap_unlock_mhz
+                            {
                                 next = self.full_ceiling_mhz;
                             }
                             self.ceiling_mhz = next;
@@ -512,13 +550,21 @@ impl Governor {
 
         // Coordinated CPU P-core cap + active/idle cpufreq governor (with hysteresis).
         // Under active GPU inference, keep CPUs in `performance` so inter-step host wakeups
-        // never stall at 338 MHz under `schedutil`; cap P-cores only under heavy SoC power/heat,
-        // and drop back to `schedutil` after 3 s of GPU idle (or under thermal panic/hot cap).
+        // and multi-node NCCL/RoCE collectives never stall at 338 MHz under `schedutil`;
+        // cap P-cores only under genuine heavy SoC power/heat, and drop back to `schedutil`
+        // after 3 s of GPU idle (or during PanicClamp / Emergency).
         if self.cfg.manage_cpu {
+            let hot_enter_c = self.cfg.tz_panic_c - 1.0;
+            let hot_exit_c = self.cfg.tz_target_c - 1.5;
+            let warm_enter = (self.power_ema_w > 76.0 && sample.tz_max_c > 84.0)
+                || sample.tz_max_c >= self.cfg.tz_target_c;
+            let warm_exit = self.power_ema_w < 68.0 && sample.tz_max_c < self.cfg.tz_soft_c - 0.5;
             self.cpu_mode = match self.cpu_mode {
                 CpuPcoreMode::HotCap(_) => {
-                    if sample.tz_max_c < self.cfg.tz_soft_c - 3.0 {
-                        if self.power_ema_w > 76.0 || sample.tz_max_c > 80.0 {
+                    if sample.tz_max_c < hot_exit_c
+                        && !matches!(state, ControlState::PanicClamp | ControlState::Emergency)
+                    {
+                        if warm_enter {
                             CpuPcoreMode::WarmCap(self.cfg.cpu_pcore_warm_khz)
                         } else {
                             CpuPcoreMode::FullBoost
@@ -528,22 +574,22 @@ impl Governor {
                     }
                 }
                 CpuPcoreMode::WarmCap(_) => {
-                    if sample.tz_max_c >= self.cfg.tz_soft_c + 2.0
+                    if sample.tz_max_c >= hot_enter_c
                         || matches!(state, ControlState::PanicClamp | ControlState::Emergency)
                     {
                         CpuPcoreMode::HotCap(self.cfg.cpu_pcore_hot_khz)
-                    } else if self.power_ema_w < 65.0 && sample.tz_max_c < 76.0 {
+                    } else if warm_exit {
                         CpuPcoreMode::FullBoost
                     } else {
                         CpuPcoreMode::WarmCap(self.cfg.cpu_pcore_warm_khz)
                     }
                 }
                 CpuPcoreMode::FullBoost => {
-                    if sample.tz_max_c >= self.cfg.tz_soft_c + 2.0
+                    if sample.tz_max_c >= hot_enter_c
                         || matches!(state, ControlState::PanicClamp | ControlState::Emergency)
                     {
                         CpuPcoreMode::HotCap(self.cfg.cpu_pcore_hot_khz)
-                    } else if self.power_ema_w > 76.0 || sample.tz_max_c > 82.0 {
+                    } else if warm_enter {
                         CpuPcoreMode::WarmCap(self.cfg.cpu_pcore_warm_khz)
                     } else {
                         CpuPcoreMode::FullBoost
@@ -552,9 +598,9 @@ impl Governor {
             };
             let gpu_active =
                 sample.gpu_util_pct > 5 || sample.power_w > 22.0 || self.power_ema_w > 22.0;
-            let thermally_stressed = matches!(self.cpu_mode, CpuPcoreMode::HotCap(_))
-                || matches!(state, ControlState::PanicClamp | ControlState::Emergency);
-            if thermally_stressed {
+            let emergency_throttle =
+                matches!(state, ControlState::PanicClamp | ControlState::Emergency);
+            if emergency_throttle {
                 self.cpu_idle_s = 0.0;
                 self.cpu_gov = CpuGovernorMode::Schedutil;
             } else if gpu_active {

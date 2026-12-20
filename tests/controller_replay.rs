@@ -214,17 +214,18 @@ fn cpu_pcore_and_fan_hysteresis_track_thermal_load() {
     }
     assert_eq!(act.cpu_gov, CpuGovernorMode::Performance);
 
-    // Heavy GPU load (>76 W) -> WarmCap + Performance + fan pre-cooling.
+    // Heavy GPU load (>76 W, TSOC > 84 C) -> WarmCap + Performance + fan pre-cooling.
     for _ in 0..40 {
-        act = gov.step(sample(82.0, 70.0, 2400, 79.0), 0.05);
+        act = gov.step(sample(82.0, 72.0, 2400, 86.0), 0.05);
     }
     assert_eq!(act.cpu_mode, CpuPcoreMode::WarmCap(cfg.cpu_pcore_warm_khz));
     assert_eq!(act.cpu_gov, CpuGovernorMode::Performance);
     assert!(act.fan_floor_state >= 10);
 
-    // Hot TSOC (>= 89 C) -> HotCap + Schedutil + high fan floor.
+    // Near-panic TSOC (>= 93.5 C) -> HotCap; during normal Regulating active inference stays
+    // Performance, while PanicClamp drops to Schedutil + high fan floor.
     for _ in 0..30 {
-        act = gov.step(sample(82.0, 78.0, 2200, 90.0), 0.05);
+        act = gov.step(sample(82.0, 80.0, 2205, 95.0), 0.05);
     }
     assert_eq!(act.cpu_mode, CpuPcoreMode::HotCap(cfg.cpu_pcore_hot_khz));
     assert_eq!(act.cpu_gov, CpuGovernorMode::Schedutil);
@@ -270,4 +271,102 @@ fn replay_actual_2026_10_13_spark_b_power_off_intervenes_immediately() {
     );
     assert!(rep.min_ceiling_mhz <= cfg.safe_clamp_mhz);
     assert!(rep.hw_trip_events >= 2);
+}
+
+#[test]
+fn idle_clock_dip_between_lanes_never_seeds_below_safe_clamp() {
+    let cfg = GovernorConfig::for_profile(Profile::Balanced);
+    let mut gov = Governor::new(cfg, 3003);
+
+    // Warm up with active prefill near 88 C TSOC.
+    for _ in 0..40 {
+        gov.step(sample(84.0, 76.0, 2418, 87.5), 0.05);
+    }
+    // Brief inter-request idle clock dip (1740 MHz, 18 W, util 10%) while TSOC is still 88.6 C.
+    let dip = TelemetrySample {
+        power_w: 18.0,
+        gpu_temp_c: 76.0,
+        sm_clock_mhz: 1740,
+        max_clock_mhz: 3003,
+        event_reasons: 0,
+        gpu_util_pct: 10,
+        tz_max_c: 88.6,
+    };
+    let act = gov.step(dip, 0.05);
+    if let Some(cap) = act.gpu_target.max_mhz() {
+        assert!(
+            cap >= cfg.safe_clamp_mhz,
+            "idle dip must never seed ceiling below safe_clamp_mhz (got {cap})"
+        );
+    }
+}
+
+#[test]
+fn panic_clamp_paces_below_safe_clamp_and_releases_for_decode() {
+    let cfg = GovernorConfig::for_profile(Profile::Balanced);
+    let mut gov = Governor::new(cfg, 3003);
+
+    // 1.0 s of sustained gpu_temp_panic (20 ticks of stale NVML 86 C at 48 W):
+    // must snap to safe_clamp_mhz (2205) and NEVER hammer to 1800 MHz!
+    for _ in 0..20 {
+        let act = gov.step(sample(48.0, 86.0, 2392, 88.0), 0.05);
+        assert_eq!(act.state, ControlState::PanicClamp);
+        assert_eq!(act.gpu_target.max_mhz(), Some(cfg.safe_clamp_mhz));
+    }
+
+    // Drop back to warm 42 W decode at TSOC 86.5 C / GPU 75 C for 12 seconds ->
+    // must clear panic cooldown and ramp all the way back to Unlocked (never trapped in hold_hysteresis)!
+    let mut last = GpuClockTarget::Capped {
+        min_mhz: 300,
+        max_mhz: cfg.safe_clamp_mhz,
+    };
+    for _ in 0..240 {
+        let act = gov.step(sample(42.0, 75.0, 2420, 86.5), 0.05);
+        last = act.gpu_target;
+    }
+    assert_eq!(
+        last,
+        GpuClockTarget::Unlocked,
+        "warm 42 W decode must unlock after cooldown instead of trapping in hold_hysteresis"
+    );
+}
+
+#[test]
+fn normal_regulation_never_drops_below_safe_clamp_and_keeps_decode_cpus_performance() {
+    let cfg = GovernorConfig::for_profile(Profile::Balanced);
+    let mut gov = Governor::new(cfg, 3003);
+
+    // 60 s of heavy 90 W prefill at 92 C TSOC -> normal Regulating must floor at safe_clamp_mhz.
+    for _ in 0..1200 {
+        let act = gov.step(sample(90.0, 81.0, 2350, 92.0), 0.05);
+        if let Some(cap) = act.gpu_target.max_mhz() {
+            assert!(
+                cap >= cfg.safe_clamp_mhz,
+                "normal regulation must not drop below safe_clamp_mhz (got {cap})"
+            );
+        }
+    }
+
+    // 60 s of warm 40 W decode at 87.5 C TSOC -> stays Unlocked (after release) and keeps Performance CPU.
+    let mut last_act = gov.step(sample(40.0, 74.0, 2450, 87.5), 0.05);
+    for _ in 0..1200 {
+        last_act = gov.step(sample(40.0, 74.0, 2450, 87.5), 0.05);
+    }
+    assert_eq!(last_act.gpu_target, GpuClockTarget::Unlocked);
+    assert_eq!(last_act.cpu_mode, CpuPcoreMode::FullBoost);
+    assert_eq!(last_act.cpu_gov, CpuGovernorMode::Performance);
+}
+
+#[test]
+fn firmware_recommended_profile_defaults_to_balanced_for_all_bios() {
+    use sparkgov::sysfs::FirmwareInfo;
+    for bios in ["5.36_0ACUM018", "5.36_0ACUM027", "unknown"] {
+        let fw = FirmwareInfo {
+            product_name: "NVIDIA_DGX_Spark".into(),
+            bios_version: bios.into(),
+            bios_date: "08/06/2025".into(),
+            warnings: vec![],
+        };
+        assert_eq!(fw.recommended_profile(), Profile::Balanced);
+    }
 }

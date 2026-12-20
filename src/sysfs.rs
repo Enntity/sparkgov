@@ -391,16 +391,12 @@ pub fn read_thermal_zones() -> ThermalSnapshot {
 }
 
 impl FirmwareInfo {
-    /// Select the default runtime profile for this host's detected firmware.
+    /// Select the default runtime profile for this host.
     ///
-    /// Older factory `0ACUM018` units default to `conservative` as a precaution;
-    /// explicit `--profile` overrides always take precedence.
+    /// All units default to `balanced`; closed-loop NVML/ACPI telemetry regulates
+    /// hotter hosts dynamically without penalizing specific BIOS strings.
     pub fn recommended_profile(&self) -> Profile {
-        if self.bios_version.contains("0ACUM018") {
-            Profile::Conservative
-        } else {
-            Profile::Balanced
-        }
+        Profile::Balanced
     }
 }
 
@@ -415,12 +411,6 @@ pub fn read_firmware_info() -> FirmwareInfo {
     let bios_date = read("/sys/class/dmi/id/bios_date");
 
     let mut warnings = Vec::new();
-    if bios_version.contains("0ACUM018") {
-        warnings.push(
-            "Older factory BIOS (0ACUM018 / 2025-08-06) detected; auto profile selects conservative as a precaution (pass --profile balanced to override)."
-                .into(),
-        );
-    }
 
     // Check ESRT firmware entries for EC version 0x03000d07 (known stricter fan lockout) vs 0x03000508.
     let esrt_root = Path::new("/sys/firmware/efi/esrt/entries");

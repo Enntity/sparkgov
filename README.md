@@ -24,7 +24,7 @@ cd sparkgov
 sudo bash scripts/install.sh
 ```
 
-`install.sh` defaults to `--profile auto` (picking `conservative` on older factory `0ACUM018` BIOS units and `balanced` otherwise; pass `balanced`, `performance`, or `conservative` to override). It builds the release binary automatically (installing a minimal Rust toolchain via `rustup` if `cargo` is not already present; zero external crate dependencies, ~4 s build on GB10), copies `/usr/local/bin/sparkgov`, disables the legacy static `gpu-clock-cap.service` if present, installs `/etc/systemd/system/sparkgov.service`, and starts the daemon. Stopping or killing the service runs `ExecStopPost=/usr/bin/nvidia-smi -lgc 300,2200`, so a Spark is never left unguarded if `sparkgov` exits or crashes.
+`install.sh` defaults to `--profile auto` (which selects `balanced`; pass `balanced`, `performance`, or `conservative` to override). It builds the release binary automatically (installing a minimal Rust toolchain via `rustup` if `cargo` is not already present; zero external crate dependencies, ~4 s build on GB10), copies `/usr/local/bin/sparkgov`, disables the legacy static `gpu-clock-cap.service` if present, installs `/etc/systemd/system/sparkgov.service`, and starts the daemon. Stopping or killing the service runs `ExecStopPost=/usr/bin/nvidia-smi -lgc 300,2200`, so a Spark is never left unguarded if `sparkgov` exits or crashes.
 
 Check live state at any time without root:
 
@@ -37,10 +37,10 @@ sparkgov watch
 ## How it works
 
 1. **Unlocked on low- and medium-power work.** When GPU power and ACPI temperatures sit below the envelope, `sparkgov` calls `nvmlDeviceResetGpuLockedClocks`. LLM decode (`44–51 W`), C4/C8 concurrency, and short bursts run at stock GB10 boost (`2,500–2,580 MHz`).
-2. **Cool burst energy bucket.** Short high-power spikes (for example, 32K or 65K cold prefills lasting 5–12 s while `TSOC < 84 °C`) draw from a leaky Joule allowance (`80 J` in `balanced`) before clock trimming begins.
-3. **Sensor-paced steady-state cruise.** On GB10, `nvmlDeviceGetPowerUsage()` refreshes roughly every `0.7–1.0 s`. Normal step-downs pace at `0.90 s` after a bumpless transfer from the live SM clock, avoiding multi-step overshoot on stale power samples.
-4. **50 ms hardware tripwire.** If NVML sets `HwThermalSlowdown (0x40)` or `HwPowerBrake (0x80)`, or `TSOC` hits `tz_panic_c` (`94.5 °C` in `balanced`), `sparkgov` clamps to `safe_clamp_mhz` (`2,205 MHz`) on the same 50 ms tick with a 10 s hold before ramping back up. Single-tick idle P-state `HwSlowdown (0x08)` transitions are ignored.
-5. **Active-latency + idle-cool CPU management.** Stock DGX Spark images pin all 10 Cortex-X925 P-cores at `3.9 GHz` under `performance`, driving idle `TSOC` up to `57 °C`; conversely, static `schedutil` lets P-cores drop to `338 MHz` during 20–30 ms GPU decode waits, adding inter-step wakeup stalls. `sparkgov` switches CPUs to `performance` immediately when the GPU is active (`gpu_util > 5%` or `> 22 W`), caps X925 max frequency (`3.0 GHz` warm above `76 W`/`82 °C`, `2.6 GHz` + `schedutil` hot), and drops back to `schedutil` after 3 s of GPU idle.
+2. **Cool burst energy bucket.** Short high-power spikes (for example, 32K or 65K cold prefills lasting 5–12 s while `TSOC < 86 °C`) draw from a leaky Joule allowance (`90 J` in `balanced`) before clock trimming begins.
+3. **Sensor-paced steady-state cruise with static-cap floor.** On GB10, `nvmlDeviceGetPowerUsage()` refreshes roughly every `0.7–1.0 s`. Normal step-downs pace at `0.90 s` after a load-guarded bumpless transfer from the live SM clock and floor at `safe_clamp_mhz` (`2,205 MHz`, so normal regulation never runs slower than a static `2,200 MHz` lock). Low-power workloads (`<= 62 W` decode/concurrency) release hysteresis automatically once safely below thermal target.
+4. **50 ms hardware tripwire.** If NVML sets `HwThermalSlowdown (0x40)` or `HwPowerBrake (0x80)`, or `TSOC` hits `tz_panic_c` (`94.5 °C` in `balanced`), `sparkgov` snaps to `safe_clamp_mhz` (`2,205 MHz`) on the same 50 ms tick with a 5 s hold, pacing any further step-down below `2,205 MHz` at `0.90 s` rather than hammering on stale 1 Hz NVML samples. Single-tick idle P-state `HwSlowdown (0x08)` transitions are ignored.
+5. **Active-latency + idle-cool CPU management.** Stock DGX Spark images pin all 10 Cortex-X925 P-cores at `3.9 GHz` under `performance`, driving idle `TSOC` up to `57 °C`; conversely, static `schedutil` lets P-cores drop to `338 MHz` during 20–30 ms GPU decode waits, adding inter-step wakeup stalls. `sparkgov` switches CPUs to `performance` immediately when the GPU is active (`gpu_util > 5%` or `> 22 W`), keeps `performance` through normal inference (capping P-cores only under genuine heavy load: `3.2 GHz` warm above `76 W`/`84 °C` or `TSOC >= 91.5 °C`, `2.8 GHz` hot near `93.5 °C`), and drops back to `schedutil` after 3 s of GPU idle (or during `PanicClamp`/`Emergency`).
 6. **Optional EC fan floor.** If [`dgx_ec_fan_control`](https://github.com/christopherowen/dgx-spark-fan-control) is loaded (on EC `0x03000508`), `sparkgov` auto-detects its cooling device and pre-ramps the fan floor before the chassis heat-soaks. If absent, fan management is skipped cleanly.
 7. **Self-healing singleton.** A PID lockfile (`/run/sparkgov/sparkgov.pid`) prevents two instances from fighting over NVML, and the daemon re-asserts its active clock target every 15 s in case an external command modifies `-lgc`.
 
@@ -48,9 +48,9 @@ sparkgov watch
 
 | Profile | Sustained GPU Power | Cool Burst Bucket | `TSOC` Soft / Target / Panic | GPU Die Soft / Panic | Safe Clamp | Peak Cap | Intended Use |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **`balanced`** *(default)* | `82.0 W` | `80 J` (`<= 100 W`, `TSOC < 84 °C`) | `87.0 / 91.0 / 94.5 °C` | `81 / 85 °C` | `2,205 MHz` | Unlocked | 24×7 serving, benchmarks, daily use |
-| **`performance`** | `85.0 W` | `120 J` (`<= 102 W`, `TSOC < 87 °C`) | `89.5 / 92.5 / 95.5 °C` | `83 / 86 °C` | `2,235 MHz` | Unlocked | Cool, well-ventilated `0ACUM027` units |
-| **`conservative`** | `78.0 W` | `35 J` (`<= 92 W`, `TSOC < 80 °C`) | `83.0 / 87.0 / 91.5 °C` | `77 / 81 °C` | `2,130 MHz` | `2,550 MHz` | Hotter `0ACUM018` units or warm rooms |
+| **`balanced`** *(default)* | `82.0 W` | `90 J` (`<= 100 W`, `TSOC < 86 °C`) | `88.5 / 91.5 / 94.5 °C` | `83 / 86 °C` | `2,205 MHz` | Unlocked | 24×7 serving, benchmarks, daily use |
+| **`performance`** | `85.0 W` | `120 J` (`<= 102 W`, `TSOC < 88 °C`) | `90.0 / 93.0 / 95.5 °C` | `84 / 87 °C` | `2,235 MHz` | Unlocked | Cool, well-ventilated units |
+| **`conservative`** | `78.0 W` | `45 J` (`<= 92 W`, `TSOC < 83 °C`) | `86.0 / 89.5 / 93.0 °C` | `80 / 84 °C` | `2,205 MHz` | `2,550 MHz` | Warm rooms or restricted airflow |
 
 Every threshold is also overridable per invocation (`--power-target`, `--power-hard`, `--burst-j`, `--tz-soft`, `--tz-target`, `--tz-panic`, `--safe-clamp`, `--peak-cap`, `--no-cpu`, `--no-fan`, `--duration-s`, `--exit-reset`, `--dry-run`, `--log-jsonl`).
 
@@ -71,10 +71,10 @@ Idle `TSOC` on the same unit dropped from `57.2 °C` to `50.7–51.8 °C` after 
 
 ## Firmware notes
 
-`sparkgov status` inspects SMBIOS and ESRT entries and flags two known DGX Spark firmware states:
+`sparkgov status` inspects SMBIOS and ESRT entries and reports the detected BIOS and EC firmware state:
 
-- **BIOS `5.36_0ACUM018` (`2025-08-06`):** Earlier factory BIOS string observed on a unit that powered off uncapped during our 2-unit 2026-10-13 soak test (firmware versions matched across both units, so the BIOS itself is not proven to be the root cause). `--profile auto` defaults `0ACUM018` units to `conservative` as a precaution; pass `--profile balanced` to override.
 - **EC `0x03000d07`:** [`dgx-spark-fan-control`](https://github.com/christopherowen/dgx-spark-fan-control) documentation and community reports note more conservative fan ramping and read-only lockout of host ARM FF-A fan-floor commands compared to `0x03000508`. `sparkgov` still regulates GPU clocks and CPUs normally on `0x03000d07`, but cannot override the internal blower floor.
+- **BIOS strings (`0ACUM018` vs `0ACUM027`):** `--profile auto` selects `balanced` uniformly across BIOS builds; multi-node testing showed chassis airflow and thermal headroom vary independently of BIOS string, and the closed-loop NVML/ACPI controller regulates hotter units dynamically from live sensor readings.
 
 ## Replay, dry-run, and validation
 
