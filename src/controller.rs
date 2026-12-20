@@ -204,10 +204,11 @@ impl Governor {
     }
 
     /// Perform bumpless transfer when first clamping down from a high/unlocked ceiling so the
-    /// governor immediately engages the actual live SM clock instead of wasting ticks above it.
+    /// governor immediately engages the actual live SM clock without overshooting GB10's ~60-80 MHz
+    /// `-lgc` ceiling-to-SM offset.
     fn bumpless_seed(&mut self, live_sm_mhz: u32) {
-        if live_sm_mhz >= self.cfg.floor_clock_mhz && live_sm_mhz + 60 < self.ceiling_mhz {
-            let seeded = self.quantize_down(live_sm_mhz);
+        if live_sm_mhz >= self.cfg.floor_clock_mhz && live_sm_mhz + 120 < self.ceiling_mhz {
+            let seeded = self.quantize_down(live_sm_mhz.saturating_add(60));
             self.ceiling_mhz = seeded.clamp(self.cfg.floor_clock_mhz, self.full_ceiling_mhz);
         }
     }
@@ -375,11 +376,11 @@ impl Governor {
             if need_step_down {
                 self.bumpless_seed(sample.sm_clock_mhz);
                 self.step_down_accum_s += dt;
-                // Cadence: faster when over hard power or tz_target, smoother when gently trimming.
-                let cadence_s = if over_power_hard || over_tz_target {
-                    0.20
+                // Cadence matched to GB10 NVML ~0.8-1.0s power refresh window to avoid blind multi-step overshoot.
+                let cadence_s = if over_tz_target {
+                    (self.cfg.step_down_cadence_s * 0.65).max(0.50)
                 } else {
-                    0.45
+                    self.cfg.step_down_cadence_s
                 };
                 // Immediately step on first entry from unlocked, then pace at cadence_s.
                 if !self.was_capped || self.step_down_accum_s >= cadence_s {
@@ -432,10 +433,28 @@ impl Governor {
 
                 if self.ceiling_mhz < self.full_ceiling_mhz {
                     if clear_to_ramp {
+                        let cool_idle = self.power_ema_w < 40.0 && sample.tz_max_c < 78.0;
+                        let interval = if cool_idle {
+                            (self.cfg.ramp_up_interval_s * 0.75).max(0.25)
+                        } else {
+                            self.cfg.ramp_up_interval_s
+                        };
                         self.ramp_up_accum_s += dt;
-                        if self.ramp_up_accum_s >= self.cfg.ramp_up_interval_s {
-                            let next = self.ceiling_mhz.saturating_add(self.cfg.step_up_mhz);
-                            self.ceiling_mhz = self.quantize_up(next).min(self.full_ceiling_mhz);
+                        if self.ramp_up_accum_s >= interval {
+                            let step_up = if cool_idle {
+                                self.cfg.step_up_mhz.max(60)
+                            } else {
+                                self.cfg.step_up_mhz
+                            };
+                            let mut next = self
+                                .quantize_up(self.ceiling_mhz.saturating_add(step_up))
+                                .min(self.full_ceiling_mhz);
+                            // Snap straight to Unlocked once past GB10's natural boost knee (avoids
+                            // crawling slowly through 2670..3003 MHz dead air).
+                            if self.cfg.peak_cap_mhz.is_none() && next >= self.cfg.snap_unlock_mhz {
+                                next = self.full_ceiling_mhz;
+                            }
+                            self.ceiling_mhz = next;
                             self.ramp_up_accum_s = 0.0;
                         }
                         state = if self.ceiling_mhz >= self.full_ceiling_mhz {

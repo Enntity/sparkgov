@@ -15,6 +15,7 @@ use sparkgov::signals;
 use sparkgov::sysfs::{read_firmware_info, read_thermal_zones, CpuManager, EcFanManager};
 
 const DEFAULT_STATUS_FILE: &str = "/run/sparkgov/status.json";
+const DEFAULT_PID_FILE: &str = "/run/sparkgov/sparkgov.pid";
 
 fn usage() {
     eprintln!(
@@ -23,6 +24,7 @@ sparkgov {} — Dynamic closed-loop GPU boost, power, and thermal governor for N
 
 USAGE:
   sparkgov run [OPTIONS]           Run the closed-loop governor daemon (20 Hz default)
+  sparkgov stop [--pid-file PATH]  Gracefully stop a running sparkgov daemon via SIGTERM
   sparkgov status [--json]         Print live GPU, ACPI thermal zones, CPU, firmware, and daemon state
   sparkgov watch [--interval-ms N] Live 0.5 s telemetry monitor
   sparkgov replay <LOG> [OPTIONS]  Replay historical 1 Hz sampler telemetry through the governor
@@ -32,6 +34,7 @@ RUN OPTIONS:
   --profile <balanced|performance|conservative>  Control profile (default: balanced)
   --device <N>                                   NVML GPU index (default: 0)
   --poll-ms <N>                                  Loop period in ms (default: 50)
+  --duration-s <SEC>                             Exit cleanly after SEC seconds (optional)
   --power-target <W>                             Sustained GPU power target in Watts
   --power-hard <W>                               Hard GPU power threshold in Watts
   --burst-j <J>                                  Cool burst energy allowance in Joules
@@ -45,6 +48,7 @@ RUN OPTIONS:
   --exit-reset                                   Reset GPU clocks on clean exit instead of 2200 MHz safe lock
   --dry-run                                      Compute control decisions without mutating hardware
   --status-file <PATH>                           Atomic JSON status path (default: {DEFAULT_STATUS_FILE})
+  --pid-file <PATH>                              Singleton PID file path (default: {DEFAULT_PID_FILE}; 'none' disables)
   --log-jsonl <PATH>                             Append 1 Hz + transition telemetry as JSONL
   --verbose                                      Log state transitions and periodic telemetry to stderr
   -h, --help                                     Show this help
@@ -88,7 +92,9 @@ fn parse_run_args(args: &[String]) -> Result<RunOpts, String> {
     let mut device = 0u32;
     let mut dry_run = false;
     let mut verbose = false;
+    let mut duration_s: Option<f64> = None;
     let mut status_file = Some(PathBuf::from(DEFAULT_STATUS_FILE));
+    let mut pid_file = Some(PathBuf::from(DEFAULT_PID_FILE));
     let mut log_jsonl: Option<PathBuf> = None;
 
     // First scan for --profile so explicit overrides apply on top of the selected profile.
@@ -118,6 +124,15 @@ fn parse_run_args(args: &[String]) -> Result<RunOpts, String> {
                 cfg.poll_interval_ms = next_arg(args, &mut i, "--poll-ms")?
                     .parse()
                     .map_err(|_| "invalid --poll-ms".to_string())?;
+            }
+            "--duration-s" => {
+                let v: f64 = next_arg(args, &mut i, "--duration-s")?
+                    .parse()
+                    .map_err(|_| "invalid --duration-s".to_string())?;
+                if v <= 0.0 {
+                    return Err("--duration-s must be > 0".into());
+                }
+                duration_s = Some(v);
             }
             "--power-target" => {
                 cfg.power_target_w = next_arg(args, &mut i, "--power-target")?
@@ -174,6 +189,14 @@ fn parse_run_args(args: &[String]) -> Result<RunOpts, String> {
                     Some(PathBuf::from(v))
                 };
             }
+            "--pid-file" => {
+                let v = next_arg(args, &mut i, "--pid-file")?;
+                pid_file = if v == "none" || v.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(v))
+                };
+            }
             "--log-jsonl" => {
                 log_jsonl = Some(PathBuf::from(next_arg(args, &mut i, "--log-jsonl")?));
             }
@@ -192,7 +215,9 @@ fn parse_run_args(args: &[String]) -> Result<RunOpts, String> {
         device,
         dry_run,
         verbose,
+        duration_s,
         status_file,
+        pid_file,
         log_jsonl,
     })
 }
@@ -202,7 +227,9 @@ struct RunOpts {
     device: u32,
     dry_run: bool,
     verbose: bool,
+    duration_s: Option<f64>,
     status_file: Option<PathBuf>,
+    pid_file: Option<PathBuf>,
     log_jsonl: Option<PathBuf>,
 }
 
@@ -277,6 +304,29 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
 fn cmd_run(args: &[String]) -> Result<(), String> {
     let opts = parse_run_args(args)?;
     signals::install_handlers();
+
+    // Enforce singleton daemon when mutating hardware so two governors cannot fight over NVML.
+    let active_pid_file = if opts.dry_run {
+        None
+    } else {
+        opts.pid_file.clone()
+    };
+    if let Some(ref pf) = active_pid_file {
+        if let Ok(raw) = fs::read_to_string(pf) {
+            if let Ok(existing_pid) = raw.trim().parse::<u32>() {
+                if existing_pid != std::process::id() && signals::pid_is_alive(existing_pid) {
+                    return Err(format!(
+                        "another sparkgov instance is already running (pid {existing_pid}, {}); stop it first with `sparkgov stop` or `systemctl stop sparkgov.service`",
+                        pf.display()
+                    ));
+                }
+            }
+        }
+        if let Some(parent) = pf.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(pf, format!("{}\n", std::process::id()));
+    }
 
     let mut gpu = NvmlGpu::open(opts.device, opts.dry_run)?;
     let info = gpu.info()?;
@@ -364,14 +414,21 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     gpu.force_apply_clock_target(init_target)?;
 
     let poll_dur = Duration::from_millis(opts.cfg.poll_interval_ms);
-    let mut last_tick = Instant::now();
+    let started_at = Instant::now();
+    let mut last_tick = started_at;
     let mut last_status_write = Instant::now() - Duration::from_secs(10);
     let mut last_verbose_log = Instant::now() - Duration::from_secs(10);
+    let mut last_reassert = Instant::now();
     let mut prev_state = None;
     let mut prev_target = Some(init_target);
 
     while !signals::stop_requested() {
         let now = Instant::now();
+        if let Some(limit_s) = opts.duration_s {
+            if now.duration_since(started_at).as_secs_f64() >= limit_s {
+                break;
+            }
+        }
         let dt_s = now.duration_since(last_tick).as_secs_f64().max(0.005);
         last_tick = now;
 
@@ -400,7 +457,15 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
         let action = gov.step(sample, dt_s);
 
-        if let Err(e) = gpu.apply_clock_target(action.gpu_target) {
+        // Periodically re-assert the target (every 15 s) to self-heal if an external
+        // tool (e.g. nvidia-smi -lgc) modified GPU clock locks out-of-band.
+        let apply_res = if now.duration_since(last_reassert) >= Duration::from_secs(15) {
+            last_reassert = now;
+            gpu.force_apply_clock_target(action.gpu_target)
+        } else {
+            gpu.apply_clock_target(action.gpu_target)
+        };
+        if let Err(e) = apply_res {
             eprintln!("ERROR applying GPU clock target: {e}");
         }
         if opts.cfg.manage_cpu {
@@ -508,7 +573,50 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
     cpu.restore();
     fan.restore();
+    if let Some(ref pf) = active_pid_file {
+        let _ = fs::remove_file(pf);
+    }
     Ok(())
+}
+
+fn cmd_stop(args: &[String]) -> Result<(), String> {
+    let mut pid_file = PathBuf::from(DEFAULT_PID_FILE);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pid-file" => pid_file = PathBuf::from(next_arg(args, &mut i, "--pid-file")?),
+            "-h" | "--help" => {
+                usage();
+                return Ok(());
+            }
+            other => return Err(format!("unknown flag: {other}")),
+        }
+        i += 1;
+    }
+    let raw = fs::read_to_string(&pid_file).map_err(|e| {
+        format!(
+            "no active sparkgov pid file at {} ({e})",
+            pid_file.display()
+        )
+    })?;
+    let pid: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid pid in {}", pid_file.display()))?;
+    if !signals::pid_is_alive(pid) {
+        let _ = fs::remove_file(&pid_file);
+        println!("sparkgov pid {pid} is not running (cleaned stale pid file)");
+        return Ok(());
+    }
+    signals::send_sigterm(pid)?;
+    for _ in 0..50 {
+        if !signals::pid_is_alive(pid) {
+            println!("sparkgov pid {pid} stopped cleanly");
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(format!("timed out waiting for sparkgov pid {pid} to exit"))
 }
 
 fn cmd_status(args: &[String]) -> Result<(), String> {
@@ -871,6 +979,7 @@ fn main() -> ExitCode {
 
     let res = match args[0].as_str() {
         "run" => cmd_run(&args[1..]),
+        "stop" => cmd_stop(&args[1..]),
         "status" => cmd_status(&args[1..]),
         "watch" => cmd_watch(&args[1..]),
         "replay" => cmd_replay(&args[1..]),

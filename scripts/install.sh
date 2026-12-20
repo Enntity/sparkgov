@@ -39,10 +39,13 @@ fi
 
 install -m 0755 "$BIN_PATH" /usr/local/bin/sparkgov
 
-# Cleanly stop & disable legacy static 2200 MHz unit if present.
+# Cleanly stop & disable legacy static 2200 MHz unit and any stray sparkgov process.
 if systemctl list-unit-files gpu-clock-cap.service >/dev/null 2>&1; then
   systemctl disable --now gpu-clock-cap.service 2>/dev/null || true
 fi
+systemctl stop sparkgov.service 2>/dev/null || true
+pkill -TERM -x sparkgov 2>/dev/null || true
+sleep 0.5
 
 /usr/local/bin/sparkgov print-service --profile "$PROFILE" ${EXTRA_ARGS:+--extra-args "$EXTRA_ARGS"} \
   > /etc/systemd/system/sparkgov.service

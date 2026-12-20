@@ -1,33 +1,22 @@
-# sparkgov
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<p align="center">
+  <img src="docs/assets/banner.png" alt="SparkGov v0.1.1. GB10 Dynamic Boost & Thermal Governor for NVIDIA DGX Spark. 20 Hz NVML, ACPI TSOC, schedutil, fail-safe." width="100%">
+</p>
 
-Dynamic closed-loop GPU boost, power, and thermal governor for **NVIDIA DGX Spark (GB10 / SM121)** and GB10 desktop systems.
+# SparkGov
 
-Zero external Rust crate dependencies. Compiles offline in ~4 seconds. Direct `libnvidia-ml.so.1` FFI (~0.3 ms per tick at 20 Hz).
+[![CI](https://github.com/Enntity/sparkgov/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Enntity/sparkgov/actions/workflows/ci.yml)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 
-## Why sparkgov exists
+**Dynamic closed-loop GPU boost, power, and thermal governor for NVIDIA DGX Spark (GB10).**
 
-Under sustained full-power GPU loads (long cold prefills, dense GEMM sweeps, multi-node serving), uncapped DGX Spark units can draw `89–94 W` GPU power while shared package hotspots (`\_TZ_.TSOC` / `TS0P` / `TS1P`) climb to `97–98 °C` — 11–17 °C hotter than `nvidia-smi` reports for the GPU die — triggering an EC hard power-off with zero OS logs.
+Uncapped DGX Spark units can power themselves off without a kernel log after ~75–100 s of continuous `90 W` GPU load. The standard workaround (`nvidia-smi -lgc 300,2200`) stops the power-offs, because cutting `10–12 W` off sustained peak load keeps the Embedded Controller below its hardware trip point. The downside is that a static `2,200 MHz` lock also caps decode (`44–51 W`), concurrent batches, and 5–12 s cold prefills that never get near the thermal cliff.
 
-The standard workaround (`nvidia-smi -lgc 300,2200`) stops the shutdowns by shaving ~10–12 W off sustained peak load, **but penalizes every low-wattage decode, concurrent batch, and short prefill burst** that draws only `40–75 W` and could safely boost to `2,450–2,600+ MHz`.
+`sparkgov` replaces the static lock with a 20 Hz closed-loop daemon in zero-dependency Rust. It loads `libnvidia-ml.so.1` directly (no `nvidia-smi` subprocesses, ~4 s offline compile on GB10), watches NVML power, die temperature, hardware throttle reasons, and all seven Linux ACPI thermal zones (`TSOC`, `TS0P`, `TS1P`, `TS0E`, `TS1E`, `TGPU`, `TUNC`), and keeps clocks unlocked until the unit approaches a sustained power or thermal ceiling.
 
-`sparkgov` replaces the static `2,200 MHz` brick wall with a 20 Hz closed-loop envelope controller:
+## Install
 
-1. **Full stock boost when clear:** Keeps GPU clocks unlocked (`nvmlDeviceResetGpuLockedClocks`) across idle, decode, concurrency, and cool short bursts (backed by a leaky burst energy bucket in Joules).
-2. **Bumpless power + thermal cruise:** On sustained heavy loads (131K–262K prefills, continuous GEMM torture), smoothly walks `nvmlDeviceSetGpuLockedClocks(300, cap)` down from the live SM clock to hold steady-state power (`<= 82 W` balanced) and hottest ACPI zone (`TSOC <= 90–93 °C`) strictly inside the safe envelope.
-3. **Zero-tolerance hardware tripwire:** Immediately clamps to `safe_clamp_mhz` (`2,175 MHz`) in a single 50 ms tick if `HwThermalSlowdown (0x40)` or `HwPowerBrake (0x80)` appears — reacting >100× faster than thermal runaway while ignoring harmless single-tick idle P-state transitions.
-4. **Coordinated CPU thermal relief:** Switches GB10's default `performance` CPU governor (which locks all 10 Cortex-X925 P-cores at `3.9 GHz` and cooks `TSOC`) to `schedutil`, and dynamically trims X925 max frequency while the GPU is under heavy load so CPU bursts don't steal shared package thermal headroom.
-5. **Optional EC fan floor pre-cooling:** Automatically detects `dgx_ec_fan_control` (if installed on EC `0x03000508`) to pre-cool the heatsink before heat soak begins.
-6. **Hard fail-safe on stop or crash:** Graceful exit restores a safe `2,200 MHz` ceiling, and the hardened `systemd` unit sets `ExecStopPost=/usr/bin/nvidia-smi -lgc 300,2200` so even `SIGKILL` never leaves a Spark unguarded.
-
-## Profiles
-
-| Profile | Sustained GPU Power | Cool Burst Allowance | `TSOC` Soft / Target / Panic | Safe Clamp | Peak Cap | Best For |
-|---|---:|---:|---:|---:|---:|---|
-| **`balanced`** *(default)* | `82.0 W` | `50 J` (`<= 90 W`, `TSOC < 84 °C`) | `86 / 90 / 94 °C` | `2,175 MHz` | Unlocked | 24×7 serving, inference + benchmarks |
-| **`performance`** | `84.5 W` | `80 J` (`<= 93 W`, `TSOC < 87 °C`) | `89 / 92 / 95 °C` | `2,200 MHz` | Unlocked | Cool, well-ventilated units (`0ACUM027`) |
-| **`conservative`** | `78.0 W` | `25 J` (`<= 85 W`, `TSOC < 80 °C`) | `82 / 86 / 91 °C` | `2,100 MHz` | `2,550 MHz` | Hotter units (`0ACUM018`) or warm rooms |
-
-## Quick start (on a DGX Spark)
+On a DGX Spark (Ubuntu 24.04 / GB10, `aarch64`):
 
 ```bash
 git clone https://github.com/Enntity/sparkgov.git
@@ -36,7 +25,9 @@ cargo build --release
 sudo bash scripts/install.sh balanced
 ```
 
-Check live GPU, ACPI thermal zones, CPU governor, firmware warnings, and active daemon telemetry:
+`install.sh` copies `/usr/local/bin/sparkgov`, disables the legacy static `gpu-clock-cap.service` if present, installs `/etc/systemd/system/sparkgov.service`, and starts the daemon. Stopping or killing the service runs `ExecStopPost=/usr/bin/nvidia-smi -lgc 300,2200`, so a Spark is never left unguarded if `sparkgov` exits or crashes.
+
+Check live state at any time without root:
 
 ```bash
 sparkgov status
@@ -44,44 +35,69 @@ sparkgov status --json
 sparkgov watch
 ```
 
-## Dry-run & historical replay
+## How it works
 
-Test control decisions without modifying clocks, CPU, or fans:
+1. **Unlocked on low- and medium-power work.** When GPU power and ACPI temperatures sit below the envelope, `sparkgov` calls `nvmlDeviceResetGpuLockedClocks`. LLM decode (`44–51 W`), C4/C8 concurrency, and short bursts run at stock GB10 boost (`2,500–2,580 MHz`).
+2. **Cool burst energy bucket.** Short high-power spikes (for example, 32K or 65K cold prefills lasting 5–12 s while `TSOC < 84 °C`) draw from a leaky Joule allowance (`80 J` in `balanced`) before clock trimming begins.
+3. **Sensor-paced steady-state cruise.** On GB10, `nvmlDeviceGetPowerUsage()` refreshes roughly every `0.7–1.0 s`. Normal step-downs pace at `0.90 s` after a bumpless transfer from the live SM clock, avoiding multi-step overshoot on stale power samples.
+4. **50 ms hardware tripwire.** If NVML sets `HwThermalSlowdown (0x40)` or `HwPowerBrake (0x80)`, or `TSOC` hits `tz_panic_c` (`94.5 °C` in `balanced`), `sparkgov` clamps to `safe_clamp_mhz` (`2,205 MHz`) on the same 50 ms tick with a 10 s hold before ramping back up. Single-tick idle P-state `HwSlowdown (0x08)` transitions are ignored.
+5. **CPU thermal relief.** Stock DGX Spark images default to the `performance` CPU governor, pinning all 10 Cortex-X925 P-cores at `3.9 GHz` and all 10 A725 E-cores at `2.8 GHz`. On a single-package SoC, those X925 cores drive `TSOC` `10–15 °C` hotter than `TGPU` during builds and tokenization. `sparkgov` switches CPUs to `schedutil` on start and caps X925 max frequency (`3.0 GHz` warm, `2.6 GHz` hot) while the GPU is pulling heavy load, then restores `3.9 GHz` when cool.
+6. **Optional EC fan floor.** If `dgx_ec_fan_control` is loaded (on EC `0x03000508`), `sparkgov` auto-detects its cooling device and pre-ramps the fan floor before the chassis heat-soaks. If absent, fan management is skipped cleanly.
+7. **Self-healing singleton.** A PID lockfile (`/run/sparkgov/sparkgov.pid`) prevents two instances from fighting over NVML, and the daemon re-asserts its active clock target every 15 s in case an external command modifies `-lgc`.
 
-```bash
-sparkgov run --profile balanced --dry-run --verbose
-```
+## Profiles
 
-Replay historical 1 Hz telemetry logs (including the October 2026 GB10 power-off logs) through the exact controller:
+| Profile | Sustained GPU Power | Cool Burst Bucket | `TSOC` Soft / Target / Panic | GPU Die Soft / Panic | Safe Clamp | Peak Cap | Intended Use |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`balanced`** *(default)* | `82.0 W` | `80 J` (`<= 100 W`, `TSOC < 84 °C`) | `87.0 / 91.0 / 94.5 °C` | `81 / 85 °C` | `2,205 MHz` | Unlocked | 24×7 serving, benchmarks, daily use |
+| **`performance`** | `85.0 W` | `120 J` (`<= 102 W`, `TSOC < 87 °C`) | `89.5 / 92.5 / 95.5 °C` | `83 / 86 °C` | `2,235 MHz` | Unlocked | Cool, well-ventilated `0ACUM027` units |
+| **`conservative`** | `78.0 W` | `35 J` (`<= 92 W`, `TSOC < 80 °C`) | `83.0 / 87.0 / 91.5 °C` | `77 / 81 °C` | `2,130 MHz` | `2,550 MHz` | Hotter `0ACUM018` units or warm rooms |
 
-```bash
-sparkgov replay /path/to/sampler-spark-b-1s.log --limit 156 --profile balanced
-```
+Every threshold is also overridable per invocation (`--power-target`, `--power-hard`, `--burst-j`, `--tz-soft`, `--tz-target`, `--tz-panic`, `--safe-clamp`, `--peak-cap`, `--no-cpu`, `--no-fan`, `--duration-s`, `--exit-reset`, `--dry-run`, `--log-jsonl`).
 
-## Firmware note (EC `0x03000508` vs `0x03000d07`)
+## Hardware measurements (`ennspark04`, `v0.1.1`, `balanced`)
 
-`sparkgov status` automatically checks SMBIOS/ESRT metadata and warns on:
-- **Older factory BIOS `0ACUM018` (2025-08-06):** historically runs hotter on `TSOC`/`TS1P` under sustained load (`conservative` profile recommended if unventilated).
-- **EC firmware `0x03000d07`:** community reports indicate conservative stock fan curves and read-only EC fan override lockout compared to `0x03000508`.
+Measured on one NVIDIA DGX Spark (`GB10`, BIOS `5.36_0ACUM027`, EC `0x03000508`, driver `580.178.04`, `n=1` per workload):
 
-## Live status & benchmark receipts
+| Workload | Clocks (SM) | GPU Power | Peak `TSOC` | Clamps | Time Unlocked / Capped | Outcome |
+|---|---|---:|---:|---:|---|---|
+| **90 s burst** (`5 s` BF16 `8192³` / `10 s` BW trough) | `2,580 MHz` peak | `96.0 W` peak | `79.4 °C` | `0` | `96.9 s / 0.0 s` | 100% unlocked, 0 trips |
+| **SparkChonk 0.3.0 · `C=1` decode** (`512` tok) | `2,554–2,574 MHz` | `44.7 W` | `72.7 °C` | `0` | `100% unlocked` | Full stock boost |
+| **SparkChonk 0.3.0 · `C=4` / `C=8` concurrency** | `2,548–2,554 MHz` | `47.6–51.8 W` | `75.6 °C` | `0` | `100% unlocked` | Full stock boost |
+| **SparkChonk 0.3.0 · `32K` / `65K` cold prefill** | `2,502–2,509 MHz` | `84.0–88.3 W` | `82.1 °C` | `0` | `100% unlocked` | Full stock boost (burst bucket) |
+| **SparkChonk 0.3.0 · `131K` cold prefill** | `2,489 MHz` | `81.0 W` steady (`89.7 W` pk) | `84.4 °C` | `1` | `15.0 s` regulated | Smoothly held `81 W` |
+| **300 s continuous BF16 `8192³` torture** (`v0.1.0`) | `2,087 MHz` avg (`2,483` pk) | `71.7 W` avg (`93.5 W` pk) | `88.1 °C` | `1` | Auto-unlocked `< 20 s` | `92.0 TFLOPS`, 0 trips |
 
-While running, `sparkgov` atomically updates `/run/sparkgov/status.json` every second with:
-- `unlocked`, `ceiling_mhz`, `state`, `reason`
-- `time_unlocked_s`, `time_capped_s`, `clamp_events`, `panic_events`, `hw_trip_events`
-- `peak_power_w`, `peak_sm_mhz`, `peak_gpu_temp_c`, `peak_tz_max_c`, `min_applied_cap_mhz`
+Idle `TSOC` on the same unit dropped from `57.2 °C` to `50.7–51.8 °C` after switching the CPU governor from `performance` to `schedutil`.
 
-Use `--log-jsonl /path/to/sparkgov.jsonl` to record 1 Hz + state-transition telemetry for benchmark runs.
+## Firmware notes
 
-## Validation
+`sparkgov status` inspects SMBIOS and ESRT entries and flags two known DGX Spark firmware states:
 
-Run unit tests and the closed-loop 600 s GB10 thermal/power plant simulation:
+- **BIOS `5.36_0ACUM018` (`2025-08-06`):** Earlier factory build that has shown larger `TSOC - GPU` deltas (`+15–17 °C`) under sustained load. Use `conservative` unless airflow is upgraded.
+- **EC `0x03000d07`:** Community teardowns report more conservative fan ramping and read-only lockout of host ARM FF-A fan-floor commands compared to `0x03000508`. `sparkgov` still regulates GPU clocks and CPUs normally on `0x03000d07`, but cannot override the internal blower floor.
+
+## Replay, dry-run, and validation
+
+Run unit tests and the closed-loop 600 s GB10 plant simulation:
 
 ```bash
 cargo test
 ```
 
-Run the zero-dependency CUDA/cuBLAS BF16 `8192³` torture and burst validator (includes an independent `98 °C` ACPI thermal kill-guard):
+Replay historical 1 Hz sampler logs (such as the October 2026 `spark-b` power-off capture) without NVIDIA hardware:
+
+```bash
+sparkgov replay /path/to/sampler-spark-b-1s.log --limit 156 --profile balanced
+```
+
+Observe decisions on a live Spark without touching clocks, CPUs, or fans:
+
+```bash
+sparkgov run --profile balanced --dry-run --verbose
+```
+
+Build and run the zero-dependency CUDA/cuBLAS BF16 `8192³` stress/burst validator (includes an independent `98 °C` ACPI thermal kill-guard):
 
 ```bash
 nvcc -O3 -arch=sm_121a scripts/gb10_stress.cu -lcublas -o target/gb10_stress
@@ -89,7 +105,15 @@ nvcc -O3 -arch=sm_121a scripts/gb10_stress.cu -lcublas -o target/gb10_stress
 ./target/gb10_stress --mode matmul --duration 600 --guard-tz 98
 ```
 
-*(A Python/PyTorch equivalent is also provided in `scripts/stress_validate.py`.)*
+## Status JSON & benchmark receipts
+
+While active, `sparkgov` atomically writes `/run/sparkgov/status.json` every second (`unlocked`, `ceiling_mhz`, `state`, `reason`, `time_unlocked_s`, `time_capped_s`, `clamp_events`, `panic_events`, `hw_trip_events`, `peak_power_w`, `peak_sm_mhz`, `peak_gpu_temp_c`, `peak_tz_max_c`, `min_applied_cap_mhz`). Pass `--log-jsonl /path/to/sparkgov.jsonl` to capture full 1 Hz + state-transition telemetry alongside a benchmark run.
+
+## Limits
+
+- Requires root (`CAP_SYS_ADMIN`) to set NVML locked clocks and write `/sys/devices/system/cpu/*/cpufreq/*`.
+- Cannot change the GB10's internal EC fan curve on EC `0x03000d07` or fix defective thermal interface contact; a unit that still trips on `conservative` needs airflow or RMA.
+- For public [SparkModelBench](https://github.com/Enntity/sparkmodelbench) submissions, report `sparkgov` activity transparently in run notes (`clamp_events`, `time_capped_s`, `min_applied_cap_mhz`) whenever clocks are dynamically regulated.
 
 ## License
 
