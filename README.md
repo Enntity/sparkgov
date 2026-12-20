@@ -66,7 +66,7 @@ Measured on one NVIDIA DGX Spark (`GB10`, BIOS `5.36_0ACUM027`, EC `0x03000508`,
 | **SparkChonk 0.3.0 · `C=4` / `C=8` concurrency** | `2,548–2,554 MHz` | `47.6–51.8 W` | `75.6 °C` | `0` | `100% unlocked` | Full stock boost |
 | **SparkChonk 0.3.0 · `32K` / `65K` cold prefill** | `2,502–2,509 MHz` | `84.0–88.3 W` | `82.1 °C` | `0` | `100% unlocked` | Full stock boost (burst bucket) |
 | **SparkChonk 0.3.0 · `131K` cold prefill** | `2,489 MHz` | `81.0 W` steady (`89.7 W` pk) | `84.4 °C` | `1` | `15.0 s` regulated | Smoothly held `81 W` |
-| **300 s continuous BF16 `8192³` torture** (`v0.1.0`) | `2,087 MHz` avg (`2,483` pk) | `71.7 W` avg (`93.5 W` pk) | `88.1 °C` | `1` | Auto-unlocked `< 20 s` | `92.0 TFLOPS`, 0 trips |
+| **600 s continuous BF16 `8192³` torture** | `2,418` pk / `2,119` avg | `95.2 W` pk / `77.0 W` steady | `89.8 °C` pk (`85.7 °C` steady) | `1` | Auto-unlocked `< 3 s` | `94.25 TFLOPS` (`98.4` burst), 0 trips |
 
 Idle `TSOC` on the same unit dropped from `57.2 °C` to `50.7–51.8 °C` after switching the CPU governor from `performance` to `schedutil`.
 
