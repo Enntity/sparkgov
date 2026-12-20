@@ -3,10 +3,10 @@
 # Build and install sparkgov + hardened systemd unit on a DGX Spark (GB10).
 #
 # Usage:
-#   sudo bash scripts/install.sh [balanced|performance|conservative] [extra sparkgov args...]
+#   sudo bash scripts/install.sh [auto|balanced|performance|conservative] [extra sparkgov args...]
 set -euo pipefail
 
-PROFILE="${1:-balanced}"
+PROFILE="${1:-auto}"
 shift || true
 EXTRA_ARGS="${*:-}"
 

@@ -31,7 +31,7 @@ USAGE:
   sparkgov print-service [OPTIONS] Print hardened systemd unit with 2200 MHz fail-safe ExecStopPost
 
 RUN OPTIONS:
-  --profile <balanced|performance|conservative>  Control profile (default: balanced)
+  --profile <auto|balanced|performance|conservative>  Control profile (default: auto)
   --device <N>                                   NVML GPU index (default: 0)
   --poll-ms <N>                                  Loop period in ms (default: 50)
   --duration-s <SEC>                             Exit cleanly after SEC seconds (optional)
@@ -87,8 +87,16 @@ fn next_arg(args: &[String], i: &mut usize, flag: &str) -> Result<String, String
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
+fn parse_profile_selector(s: &str) -> Result<Option<Profile>, String> {
+    if s.eq_ignore_ascii_case("auto") {
+        Ok(None)
+    } else {
+        Profile::parse(s).map(Some)
+    }
+}
+
 fn parse_run_args(args: &[String]) -> Result<RunOpts, String> {
-    let mut profile = Profile::Balanced;
+    let mut profile_opt: Option<Profile> = None;
     let mut device = 0u32;
     let mut dry_run = false;
     let mut verbose = false;
@@ -102,11 +110,12 @@ fn parse_run_args(args: &[String]) -> Result<RunOpts, String> {
     while i < args.len() {
         if args[i] == "--profile" {
             let v = next_arg(args, &mut i, "--profile")?;
-            profile = Profile::parse(&v)?;
+            profile_opt = parse_profile_selector(&v)?;
         }
         i += 1;
     }
 
+    let profile = profile_opt.unwrap_or_else(|| read_firmware_info().recommended_profile());
     let mut cfg = GovernorConfig::for_profile(profile);
 
     let mut i = 0;
@@ -929,13 +938,19 @@ fn cmd_replay(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_print_service(args: &[String]) -> Result<(), String> {
-    let mut profile = Profile::Balanced;
+    let mut profile_arg = "auto".to_string();
     let mut bin_path = "/usr/local/bin/sparkgov".to_string();
     let mut extra = String::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--profile" => profile = Profile::parse(&next_arg(args, &mut i, "--profile")?)?,
+            "--profile" => {
+                let v = next_arg(args, &mut i, "--profile")?;
+                profile_arg = match parse_profile_selector(&v)? {
+                    Some(p) => p.as_str().to_string(),
+                    None => "auto".to_string(),
+                };
+            }
             "--bin" => bin_path = next_arg(args, &mut i, "--bin")?,
             "--extra-args" => extra = next_arg(args, &mut i, "--extra-args")?,
             "-h" | "--help" => {
@@ -954,14 +969,14 @@ fn cmd_print_service(args: &[String]) -> Result<(), String> {
     println!(
         "\
 [Unit]
-Description=sparkgov dynamic GB10 GPU boost, power, and thermal governor ({profile})
+Description=sparkgov dynamic GB10 GPU boost, power, and thermal governor ({profile_arg})
 After=nvidia-persistenced.service
 Conflicts=gpu-clock-cap.service
 
 [Service]
 Type=simple
 RuntimeDirectory=sparkgov
-ExecStart={bin_path} run --profile {profile} --status-file /run/sparkgov/status.json{extra_sp}
+ExecStart={bin_path} run --profile {profile_arg} --status-file /run/sparkgov/status.json{extra_sp}
 # Hard fail-safe: even on SIGKILL or unexpected crash, never leave a Spark unguarded.
 ExecStopPost=/usr/bin/nvidia-smi -lgc 300,2200
 Restart=always

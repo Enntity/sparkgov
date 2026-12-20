@@ -21,10 +21,10 @@ On a DGX Spark (Ubuntu 24.04 / GB10, `aarch64`):
 ```bash
 git clone https://github.com/Enntity/sparkgov.git
 cd sparkgov
-sudo bash scripts/install.sh balanced
+sudo bash scripts/install.sh
 ```
 
-`install.sh` builds the release binary automatically (installing a minimal Rust toolchain via `rustup` if `cargo` is not already present; zero external crate dependencies, ~4 s build on GB10), copies `/usr/local/bin/sparkgov`, disables the legacy static `gpu-clock-cap.service` if present, installs `/etc/systemd/system/sparkgov.service`, and starts the daemon. Stopping or killing the service runs `ExecStopPost=/usr/bin/nvidia-smi -lgc 300,2200`, so a Spark is never left unguarded if `sparkgov` exits or crashes.
+`install.sh` defaults to `--profile auto` (picking `conservative` on older factory `0ACUM018` BIOS units and `balanced` otherwise; pass `balanced`, `performance`, or `conservative` to override). It builds the release binary automatically (installing a minimal Rust toolchain via `rustup` if `cargo` is not already present; zero external crate dependencies, ~4 s build on GB10), copies `/usr/local/bin/sparkgov`, disables the legacy static `gpu-clock-cap.service` if present, installs `/etc/systemd/system/sparkgov.service`, and starts the daemon. Stopping or killing the service runs `ExecStopPost=/usr/bin/nvidia-smi -lgc 300,2200`, so a Spark is never left unguarded if `sparkgov` exits or crashes.
 
 Check live state at any time without root:
 
@@ -73,7 +73,7 @@ Idle `TSOC` on the same unit dropped from `57.2 °C` to `50.7–51.8 °C` after 
 
 `sparkgov status` inspects SMBIOS and ESRT entries and flags two known DGX Spark firmware states:
 
-- **BIOS `5.36_0ACUM018` (`2025-08-06`):** Earlier factory build that has shown larger `TSOC - GPU` deltas (`+15–17 °C`) under sustained load. Use `conservative` unless airflow is upgraded.
+- **BIOS `5.36_0ACUM018` (`2025-08-06`):** Earlier factory BIOS string observed on a unit that powered off uncapped during our 2-unit 2026-10-13 soak test (firmware versions matched across both units, so the BIOS itself is not proven to be the root cause). `--profile auto` defaults `0ACUM018` units to `conservative` as a precaution; pass `--profile balanced` to override.
 - **EC `0x03000d07`:** [`dgx-spark-fan-control`](https://github.com/christopherowen/dgx-spark-fan-control) documentation and community reports note more conservative fan ramping and read-only lockout of host ARM FF-A fan-floor commands compared to `0x03000508`. `sparkgov` still regulates GPU clocks and CPUs normally on `0x03000d07`, but cannot override the internal blower floor.
 
 ## Replay, dry-run, and validation

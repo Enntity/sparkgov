@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::config::Profile;
+
 use crate::controller::{CpuGovernorMode, CpuPcoreMode};
 
 #[derive(Debug, Clone)]
@@ -388,6 +390,20 @@ pub fn read_thermal_zones() -> ThermalSnapshot {
     }
 }
 
+impl FirmwareInfo {
+    /// Select the default runtime profile for this host's detected firmware.
+    ///
+    /// Older factory `0ACUM018` units default to `conservative` as a precaution;
+    /// explicit `--profile` overrides always take precedence.
+    pub fn recommended_profile(&self) -> Profile {
+        if self.bios_version.contains("0ACUM018") {
+            Profile::Conservative
+        } else {
+            Profile::Balanced
+        }
+    }
+}
+
 pub fn read_firmware_info() -> FirmwareInfo {
     let read = |p: &str| {
         fs::read_to_string(p)
@@ -401,7 +417,7 @@ pub fn read_firmware_info() -> FirmwareInfo {
     let mut warnings = Vec::new();
     if bios_version.contains("0ACUM018") {
         warnings.push(
-            "Older factory BIOS (0ACUM018 / 2025-08-06) detected; units on this BIOS have shown higher TSOC hotspot deltas under sustained load. Consider the conservative profile or tighter airflow."
+            "Older factory BIOS (0ACUM018 / 2025-08-06) detected; auto profile selects conservative as a precaution (pass --profile balanced to override)."
                 .into(),
         );
     }
