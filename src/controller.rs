@@ -56,6 +56,23 @@ pub enum CpuPcoreMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuGovernorMode {
+    /// Keep CPUs responsive during active GPU work (eliminates 338 MHz wakeup stalls between steps).
+    Performance,
+    /// Dynamic idle/thermal power-saving governor when GPU is idle or TSOC is hot.
+    Schedutil,
+}
+
+impl CpuGovernorMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Performance => "performance",
+            Self::Schedutil => "schedutil",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlState {
     /// Completely clear of thermal and power envelopes; full stock boost (or peak_cap_mhz).
     Boost,
@@ -85,6 +102,7 @@ impl ControlState {
 pub struct ControlAction {
     pub gpu_target: GpuClockTarget,
     pub cpu_mode: CpuPcoreMode,
+    pub cpu_gov: CpuGovernorMode,
     /// Suggested EC fan cooling-device floor state (0..=12 for `dgx_ec_fan_control`).
     pub fan_floor_state: u32,
     pub state: ControlState,
@@ -133,6 +151,10 @@ pub struct Governor {
     hw_slowdown_streak: u32,
     /// Current CPU P-core cap mode (with hysteresis).
     cpu_mode: CpuPcoreMode,
+    /// Current CPU cpufreq governor mode (performance under active GPU load, schedutil when idle/hot).
+    cpu_gov: CpuGovernorMode,
+    /// Continuous GPU idle timer (s) before relaxing CPU governor back to schedutil.
+    cpu_idle_s: f64,
     /// Current EC fan floor state (with hysteresis).
     fan_floor_state: u32,
     /// Previous GPU target to detect fresh clamp events.
@@ -162,6 +184,8 @@ impl Governor {
             step_down_accum_s: 0.0,
             hw_slowdown_streak: 0,
             cpu_mode: CpuPcoreMode::FullBoost,
+            cpu_gov: CpuGovernorMode::Schedutil,
+            cpu_idle_s: 0.0,
             fan_floor_state: 0,
             was_capped: false,
             stats: GovernorStats::default(),
@@ -486,13 +510,15 @@ impl Governor {
             }
         }
 
-        // Coordinated CPU P-core cap (with hysteresis) so 10x X925 @ 3.9 GHz don't cook TSOC
-        // while the GPU is drawing heavy power.
+        // Coordinated CPU P-core cap + active/idle cpufreq governor (with hysteresis).
+        // Under active GPU inference, keep CPUs in `performance` so inter-step host wakeups
+        // never stall at 338 MHz under `schedutil`; cap P-cores only under heavy SoC power/heat,
+        // and drop back to `schedutil` after 3 s of GPU idle (or under thermal panic/hot cap).
         if self.cfg.manage_cpu {
             self.cpu_mode = match self.cpu_mode {
                 CpuPcoreMode::HotCap(_) => {
                     if sample.tz_max_c < self.cfg.tz_soft_c - 3.0 {
-                        if self.power_ema_w > 60.0 || sample.tz_max_c > 80.0 {
+                        if self.power_ema_w > 76.0 || sample.tz_max_c > 80.0 {
                             CpuPcoreMode::WarmCap(self.cfg.cpu_pcore_warm_khz)
                         } else {
                             CpuPcoreMode::FullBoost
@@ -503,10 +529,10 @@ impl Governor {
                 }
                 CpuPcoreMode::WarmCap(_) => {
                     if sample.tz_max_c >= self.cfg.tz_soft_c + 2.0
-                        || state == ControlState::PanicClamp
+                        || matches!(state, ControlState::PanicClamp | ControlState::Emergency)
                     {
                         CpuPcoreMode::HotCap(self.cfg.cpu_pcore_hot_khz)
-                    } else if self.power_ema_w < 42.0 && sample.tz_max_c < 74.0 {
+                    } else if self.power_ema_w < 65.0 && sample.tz_max_c < 76.0 {
                         CpuPcoreMode::FullBoost
                     } else {
                         CpuPcoreMode::WarmCap(self.cfg.cpu_pcore_warm_khz)
@@ -514,18 +540,35 @@ impl Governor {
                 }
                 CpuPcoreMode::FullBoost => {
                     if sample.tz_max_c >= self.cfg.tz_soft_c + 2.0
-                        || state == ControlState::PanicClamp
+                        || matches!(state, ControlState::PanicClamp | ControlState::Emergency)
                     {
                         CpuPcoreMode::HotCap(self.cfg.cpu_pcore_hot_khz)
-                    } else if self.power_ema_w > 60.0 || sample.tz_max_c > 82.0 {
+                    } else if self.power_ema_w > 76.0 || sample.tz_max_c > 82.0 {
                         CpuPcoreMode::WarmCap(self.cfg.cpu_pcore_warm_khz)
                     } else {
                         CpuPcoreMode::FullBoost
                     }
                 }
             };
+            let gpu_active =
+                sample.gpu_util_pct > 5 || sample.power_w > 22.0 || self.power_ema_w > 22.0;
+            let thermally_stressed = matches!(self.cpu_mode, CpuPcoreMode::HotCap(_))
+                || matches!(state, ControlState::PanicClamp | ControlState::Emergency);
+            if thermally_stressed {
+                self.cpu_idle_s = 0.0;
+                self.cpu_gov = CpuGovernorMode::Schedutil;
+            } else if gpu_active {
+                self.cpu_idle_s = 0.0;
+                self.cpu_gov = CpuGovernorMode::Performance;
+            } else {
+                self.cpu_idle_s += dt;
+                if self.cpu_idle_s >= 3.0 {
+                    self.cpu_gov = CpuGovernorMode::Schedutil;
+                }
+            }
         } else {
             self.cpu_mode = CpuPcoreMode::FullBoost;
+            self.cpu_gov = CpuGovernorMode::Performance;
         }
 
         // Coordinated optional EC fan floor pre-cooling (states 0..=12 for dgx_ec_fan_control).
@@ -572,6 +615,7 @@ impl Governor {
         ControlAction {
             gpu_target,
             cpu_mode: self.cpu_mode,
+            cpu_gov: self.cpu_gov,
             fan_floor_state: self.fan_floor_state,
             state,
             reason,

@@ -256,7 +256,7 @@ fn format_telemetry_json(
         CpuPcoreMode::HotCap(k) => format!("hot_{}mhz", k / 1000),
     };
     format!(
-        "{{\"ts_ms\":{},\"profile\":\"{}\",\"dry_run\":{},\"state\":\"{}\",\"reason\":\"{}\",\"unlocked\":{},\"ceiling_mhz\":{},\"sm_mhz\":{},\"power_w\":{:.2},\"power_ema_w\":{:.2},\"gpu_temp_c\":{:.1},\"tz_max_c\":{:.1},\"tz_max_label\":\"{}\",\"tz_pred_c\":{:.1},\"gpu_util_pct\":{},\"event_reasons\":\"0x{:08x}\",\"event_reasons_text\":\"{}\",\"burst_joules\":{:.1},\"cpu_mode\":\"{}\",\"fan_floor\":{},\"ticks\":{},\"time_unlocked_s\":{:.2},\"time_capped_s\":{:.2},\"clamp_events\":{},\"panic_events\":{},\"hw_trip_events\":{},\"peak_power_w\":{:.2},\"peak_sm_mhz\":{},\"peak_gpu_temp_c\":{:.1},\"peak_tz_max_c\":{:.1},\"min_applied_cap_mhz\":{}}}",
+        "{{\"ts_ms\":{},\"profile\":\"{}\",\"dry_run\":{},\"state\":\"{}\",\"reason\":\"{}\",\"unlocked\":{},\"ceiling_mhz\":{},\"sm_mhz\":{},\"power_w\":{:.2},\"power_ema_w\":{:.2},\"gpu_temp_c\":{:.1},\"tz_max_c\":{:.1},\"tz_max_label\":\"{}\",\"tz_pred_c\":{:.1},\"gpu_util_pct\":{},\"event_reasons\":\"0x{:08x}\",\"event_reasons_text\":\"{}\",\"burst_joules\":{:.1},\"cpu_mode\":\"{}\",\"cpu_gov\":\"{}\",\"fan_floor\":{},\"ticks\":{},\"time_unlocked_s\":{:.2},\"time_capped_s\":{:.2},\"clamp_events\":{},\"panic_events\":{},\"hw_trip_events\":{},\"peak_power_w\":{:.2},\"peak_sm_mhz\":{},\"peak_gpu_temp_c\":{:.1},\"peak_tz_max_c\":{:.1},\"min_applied_cap_mhz\":{}}}",
         ts_ms,
         profile.as_str(),
         dry_run,
@@ -276,6 +276,7 @@ fn format_telemetry_json(
         json_escape(&format_reasons(sample.event_reasons)),
         action.burst_joules,
         cpu_str,
+        action.cpu_gov.as_str(),
         action.fan_floor_state,
         gov.stats.ticks,
         gov.stats.time_unlocked_s,
@@ -375,13 +376,10 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
 
     if opts.cfg.manage_cpu {
-        match cpu.set_schedutil() {
-            Ok(n) => eprintln!(
-                "  cpu: switched {n} CPUs to schedutil (dry_run={})",
-                opts.dry_run
-            ),
-            Err(e) => eprintln!("  WARNING: CPU governor switch failed (continuing GPU-only): {e}"),
-        }
+        eprintln!(
+            "  cpu: dynamic governor enabled (performance under active GPU load, schedutil at idle/hot; dry_run={})",
+            opts.dry_run
+        );
     }
 
     let mut jsonl_file = match opts.log_jsonl {
@@ -469,6 +467,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             eprintln!("ERROR applying GPU clock target: {e}");
         }
         if opts.cfg.manage_cpu {
+            if let Err(e) = cpu.apply_governor(action.cpu_gov) {
+                eprintln!(
+                    "WARNING applying CPU governor {}: {e}",
+                    action.cpu_gov.as_str()
+                );
+            }
             if let Err(e) = cpu.apply_pcore_mode(action.cpu_mode) {
                 eprintln!("WARNING applying CPU P-core cap: {e}");
             }

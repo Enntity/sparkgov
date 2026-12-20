@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::controller::CpuPcoreMode;
+use crate::controller::{CpuGovernorMode, CpuPcoreMode};
 
 #[derive(Debug, Clone)]
 pub struct ThermalZoneReading {
@@ -38,7 +38,7 @@ pub struct FirmwareInfo {
 pub struct CpuManager {
     cpus: Vec<CpuClusterInfo>,
     active_mode: Option<CpuPcoreMode>,
-    applied_governor: bool,
+    active_gov: Option<CpuGovernorMode>,
     dry_run: bool,
 }
 
@@ -105,7 +105,7 @@ impl CpuManager {
         Self {
             cpus,
             active_mode: None,
-            applied_governor: false,
+            active_gov: None,
             dry_run,
         }
     }
@@ -153,8 +153,8 @@ impl CpuManager {
             .max()
     }
 
-    pub fn set_schedutil(&mut self) -> Result<usize, String> {
-        if self.cpus.is_empty() {
+    pub fn apply_governor(&mut self, mode: CpuGovernorMode) -> Result<usize, String> {
+        if self.active_gov == Some(mode) || self.cpus.is_empty() {
             return Ok(0);
         }
         let mut changed = 0usize;
@@ -164,12 +164,23 @@ impl CpuManager {
                 c.cpu_id
             );
             let avail = fs::read_to_string(&avail_path).unwrap_or_default();
-            let target = if avail.split_whitespace().any(|g| g == "schedutil") {
-                "schedutil"
-            } else if avail.split_whitespace().any(|g| g == "ondemand") {
-                "ondemand"
-            } else {
-                continue;
+            let target = match mode {
+                CpuGovernorMode::Performance => {
+                    if avail.split_whitespace().any(|g| g == "performance") {
+                        "performance"
+                    } else {
+                        continue;
+                    }
+                }
+                CpuGovernorMode::Schedutil => {
+                    if avail.split_whitespace().any(|g| g == "schedutil") {
+                        "schedutil"
+                    } else if avail.split_whitespace().any(|g| g == "ondemand") {
+                        "ondemand"
+                    } else {
+                        continue;
+                    }
+                }
             };
             let gov_path = format!(
                 "/sys/devices/system/cpu/cpu{}/cpufreq/scaling_governor",
@@ -180,7 +191,7 @@ impl CpuManager {
             }
             changed += 1;
         }
-        self.applied_governor = true;
+        self.active_gov = Some(mode);
         Ok(changed)
     }
 
@@ -223,7 +234,7 @@ impl CpuManager {
                 );
                 let _ = fs::write(&path, c.orig_max_khz.to_string());
             }
-            if self.applied_governor && !c.orig_governor.is_empty() {
+            if self.active_gov.is_some() && !c.orig_governor.is_empty() {
                 let path = format!(
                     "/sys/devices/system/cpu/cpu{}/cpufreq/scaling_governor",
                     c.cpu_id
@@ -232,7 +243,7 @@ impl CpuManager {
             }
         }
         self.active_mode = None;
-        self.applied_governor = false;
+        self.active_gov = None;
     }
 }
 

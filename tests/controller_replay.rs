@@ -1,7 +1,8 @@
 use sparkgov::config::{GovernorConfig, Profile};
 use sparkgov::controller::{
-    ControlState, CpuPcoreMode, Governor, GpuClockTarget, TelemetrySample, REASON_HW_POWER_BRAKE,
-    REASON_HW_SLOWDOWN, REASON_HW_THERMAL_SLOWDOWN, REASON_SW_THERMAL_SLOWDOWN,
+    ControlState, CpuGovernorMode, CpuPcoreMode, Governor, GpuClockTarget, TelemetrySample,
+    REASON_HW_POWER_BRAKE, REASON_HW_SLOWDOWN, REASON_HW_THERMAL_SLOWDOWN,
+    REASON_SW_THERMAL_SLOWDOWN,
 };
 use sparkgov::replay::{parse_sampler_log, replay_rows};
 
@@ -196,28 +197,45 @@ fn cpu_pcore_and_fan_hysteresis_track_thermal_load() {
 
     let act_idle = gov.step(sample(12.0, 48.0, 305, 55.0), 0.05);
     assert_eq!(act_idle.cpu_mode, CpuPcoreMode::FullBoost);
+    assert_eq!(act_idle.cpu_gov, CpuGovernorMode::Schedutil);
     assert_eq!(act_idle.fan_floor_state, 0);
 
-    // Warm GPU load (>60W) -> WarmCap + fan pre-cooling.
+    // Moderate GPU inference load (60 W, 72 C) -> stays FullBoost + Performance governor (no 338 MHz wakeup stalls).
     let mut act = act_idle;
     for _ in 0..30 {
-        act = gov.step(sample(72.0, 68.0, 2400, 78.0), 0.05);
+        act = gov.step(sample(60.0, 64.0, 2500, 72.0), 0.05);
+    }
+    assert_eq!(act.cpu_mode, CpuPcoreMode::FullBoost);
+    assert_eq!(act.cpu_gov, CpuGovernorMode::Performance);
+
+    // Brief 1.0 s pause between inference requests stays Performance (3 s idle hysteresis).
+    for _ in 0..20 {
+        act = gov.step(sample(14.0, 54.0, 305, 62.0), 0.05);
+    }
+    assert_eq!(act.cpu_gov, CpuGovernorMode::Performance);
+
+    // Heavy GPU load (>76 W) -> WarmCap + Performance + fan pre-cooling.
+    for _ in 0..40 {
+        act = gov.step(sample(82.0, 70.0, 2400, 79.0), 0.05);
     }
     assert_eq!(act.cpu_mode, CpuPcoreMode::WarmCap(cfg.cpu_pcore_warm_khz));
-    assert!(act.fan_floor_state >= 7);
+    assert_eq!(act.cpu_gov, CpuGovernorMode::Performance);
+    assert!(act.fan_floor_state >= 10);
 
-    // Hot TSOC (>= 88C) -> HotCap + high fan floor.
+    // Hot TSOC (>= 89 C) -> HotCap + Schedutil + high fan floor.
     for _ in 0..30 {
         act = gov.step(sample(82.0, 78.0, 2200, 90.0), 0.05);
     }
     assert_eq!(act.cpu_mode, CpuPcoreMode::HotCap(cfg.cpu_pcore_hot_khz));
+    assert_eq!(act.cpu_gov, CpuGovernorMode::Schedutil);
     assert_eq!(act.fan_floor_state, 12);
 
-    // Cool completely -> restores FullBoost and fan floor 0.
+    // Cool completely for >3 s idle -> restores FullBoost, Schedutil, and fan floor 0.
     for _ in 0..80 {
         act = gov.step(sample(15.0, 50.0, 305, 60.0), 0.05);
     }
     assert_eq!(act.cpu_mode, CpuPcoreMode::FullBoost);
+    assert_eq!(act.cpu_gov, CpuGovernorMode::Schedutil);
     assert_eq!(act.fan_floor_state, 0);
 }
 
