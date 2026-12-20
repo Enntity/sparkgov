@@ -54,7 +54,9 @@ sparkgov watch
 
 Every threshold is also overridable per invocation (`--power-target`, `--power-hard`, `--burst-j`, `--tz-soft`, `--tz-target`, `--tz-panic`, `--safe-clamp`, `--peak-cap`, `--no-cpu`, `--no-fan`, `--duration-s`, `--exit-reset`, `--dry-run`, `--log-jsonl`).
 
-## Hardware measurements (`ennspark04`, `v0.1.1`, `balanced`)
+## Hardware measurements
+
+### 1× DGX Spark (`v0.1.1`, `balanced`)
 
 Measured on one NVIDIA DGX Spark (`GB10`, BIOS `5.36_0ACUM027`, EC `0x03000508`, driver `580.178.04`, `n=1` per workload):
 
@@ -68,6 +70,18 @@ Measured on one NVIDIA DGX Spark (`GB10`, BIOS `5.36_0ACUM027`, EC `0x03000508`,
 | **600 s continuous BF16 `8192³` torture** | `2,418` pk / `2,119` avg | `95.2 W` pk / `77.0 W` steady | `89.8 °C` pk (`85.7 °C` steady) | `1` | Auto-unlocked `< 3 s` | `94.25 TFLOPS` (`98.4` burst), 0 trips |
 
 Idle `TSOC` on the same unit dropped from `57.2 °C` to `50.7–51.8 °C` after switching the CPU governor from `performance` to `schedutil`.
+
+### 3× DGX Spark TP=3 Controlled A/B (`v0.1.3`, `balanced` vs static `2,200 MHz` cap)
+
+Measured on the identical [SparkSeek `v0.6.5`](https://github.com/Enntity/sparkseek/releases/tag/v0.6.5) container (`63c6ffc1fd2e`) serving `DeepSeek-V4.1-Flash-1214` native lossless on 3× DGX Spark over ConnectX-7 RoCE v2 ([full report & 3-node 1 Hz telemetry](docs/tp3-sparkseek-ab.md)). `sparkgov v0.1.3` beat the static `2,200 MHz` cap on **13/13** measured metrics (`87.5%–92.9%` unlocked, `min_cap = 2,205–2,355 MHz`, `0` crashes/Xids/power-offs):
+
+| Workload | Static `2,200 MHz` | `sparkgov v0.1.3` | Clean 1-Variable Delta |
+|---|---:|---:|---:|
+| **Cold Prefill · 8K / 32K / 64K / 131K / 262K** | `8.24K / 11.17K / 11.48K / 11.50K / 11.33K` | **`8.65K / 11.76K / 12.02K / 11.96K / 11.75K`** | **`+3.6%` to `+5.2%`** |
+| **Decode · Code / Prose / Structured** (15/15 gates) | `90.97 / 59.52 / 123.59 tok/s` | **`92.95 / 60.97 / 126.08 tok/s`** | **`+2.0%` to `+2.4%`** |
+| **Concurrency · C1 / C2 / C4 / C8** (agg tok/s) | `66.17 / 98.87 / 141.84 / 188.65` | **`67.27 / 100.67 / 144.61 / 205.19`** | **`+1.7%` to `+8.8%`** (`C=8`) |
+| **Staggered C4** (wall / max gap) | `21.65 s` (`0.73–0.74 s`) | **`21.54 s` (`0.70–0.72 s`)** | **`-0.5%` wall, `-0.34 s` S4 TTFT** |
+| **Full 7-Lane SparkModelBench** | — | **`83.9 / 100` SparkIndex** (`#2` TP=3) | `24/24` needles in `79.3 s`, `10/12` Quality |
 
 ## Firmware notes
 
