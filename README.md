@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <p align="center">
-  <img src="docs/assets/banner.png" alt="SparkGov v0.1.4. GB10 Dynamic Boost & Thermal Governor for NVIDIA DGX Spark. 20 Hz NVML, ACPI TSOC, 2205 MHz floor, fail-safe." width="100%">
+  <img src="docs/assets/banner.png" alt="SparkGov. GB10 Dynamic Boost & Thermal Governor for NVIDIA DGX Spark. 20 Hz NVML, ACPI TSOC, 2205 MHz floor, fail-safe. +5.2% Prefill, +8.8% C8, +2.4% Decode, 0 Trips." width="100%">
 </p>
 
 # SparkGov
