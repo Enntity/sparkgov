@@ -30,7 +30,14 @@ run_as_build_user() {
   fi
 }
 
+NEEDS_BUILD=0
 if [[ ! -x "$BIN_PATH" ]]; then
+  NEEDS_BUILD=1
+elif [[ "$REPO_DIR/Cargo.toml" -nt "$BIN_PATH" ]] || [[ -n "$(find "$REPO_DIR/src" -type f -newer "$BIN_PATH" -print -quit 2>/dev/null)" ]]; then
+  NEEDS_BUILD=1
+fi
+
+if [[ "$NEEDS_BUILD" -eq 1 ]]; then
   if ! command -v cc >/dev/null 2>&1; then
     if command -v apt-get >/dev/null 2>&1; then
       echo "Installing build-essential (C linker required for Rust build)..."

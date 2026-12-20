@@ -1,6 +1,6 @@
 [package]
 name = "sparkgov"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 rust-version = "1.75"
 description = "Dynamic closed-loop GPU boost, power, and thermal governor for NVIDIA DGX Spark (GB10)"
