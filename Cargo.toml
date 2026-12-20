@@ -1,0 +1,20 @@
+[package]
+name = "sparkgov"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Dynamic closed-loop GPU boost, power, and thermal governor for NVIDIA DGX Spark (GB10)"
+license = "AGPL-3.0-only"
+repository = "https://github.com/Enntity/sparkgov"
+keywords = ["nvidia", "gb10", "dgx-spark", "nvml", "thermal-governor"]
+categories = ["command-line-utilities", "hardware-support"]
+
+[dependencies]
+# Intentionally zero external crate dependencies so sparkgov compiles
+# offline in seconds on any DGX Spark / GB10 Linux host.
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

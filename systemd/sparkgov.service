@@ -1,0 +1,17 @@
+[Unit]
+Description=sparkgov dynamic GB10 GPU boost, power, and thermal governor (balanced)
+After=nvidia-persistenced.service
+Conflicts=gpu-clock-cap.service
+
+[Service]
+Type=simple
+RuntimeDirectory=sparkgov
+ExecStart=/usr/local/bin/sparkgov run --profile balanced --status-file /run/sparkgov/status.json
+# Hard fail-safe: even on SIGKILL or unexpected crash, never leave a Spark unguarded.
+ExecStopPost=/usr/bin/nvidia-smi -lgc 300,2200
+Restart=always
+RestartSec=1
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

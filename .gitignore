@@ -1,0 +1,6 @@
+/target
+Cargo.lock
+*.jsonl
+*.log
+*.csv
+.DS_Store
