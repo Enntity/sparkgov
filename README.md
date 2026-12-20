@@ -21,11 +21,10 @@ On a DGX Spark (Ubuntu 24.04 / GB10, `aarch64`):
 ```bash
 git clone https://github.com/Enntity/sparkgov.git
 cd sparkgov
-cargo build --release
 sudo bash scripts/install.sh balanced
 ```
 
-`install.sh` copies `/usr/local/bin/sparkgov`, disables the legacy static `gpu-clock-cap.service` if present, installs `/etc/systemd/system/sparkgov.service`, and starts the daemon. Stopping or killing the service runs `ExecStopPost=/usr/bin/nvidia-smi -lgc 300,2200`, so a Spark is never left unguarded if `sparkgov` exits or crashes.
+`install.sh` builds the release binary automatically (installing a minimal Rust toolchain via `rustup` if `cargo` is not already present; zero external crate dependencies, ~4 s build on GB10), copies `/usr/local/bin/sparkgov`, disables the legacy static `gpu-clock-cap.service` if present, installs `/etc/systemd/system/sparkgov.service`, and starts the daemon. Stopping or killing the service runs `ExecStopPost=/usr/bin/nvidia-smi -lgc 300,2200`, so a Spark is never left unguarded if `sparkgov` exits or crashes.
 
 Check live state at any time without root:
 

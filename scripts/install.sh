@@ -22,19 +22,54 @@ fi
 BUILD_USER="${SUDO_USER:-root}"
 BIN_PATH="$REPO_DIR/target/release/sparkgov"
 
-if [[ ! -x "$BIN_PATH" ]]; then
-  echo "Building sparkgov (--release) as $BUILD_USER..."
+run_as_build_user() {
   if [[ "$BUILD_USER" != "root" ]]; then
-    sudo -u "$BUILD_USER" bash -lc "
-      export RUSTUP_HOME=\"\${RUSTUP_HOME:-\$HOME/.local/rust/rustup}\"
-      export CARGO_HOME=\"\${CARGO_HOME:-\$HOME/.local/rust/cargo}\"
-      export PATH=\"\$CARGO_HOME/bin:\$HOME/.cargo/bin:\$PATH\"
-      cd $(printf '%q' "$REPO_DIR")
-      cargo build --release
-    "
+    sudo -u "$BUILD_USER" bash -lc "$1"
   else
-    (cd "$REPO_DIR" && cargo build --release)
+    bash -lc "$1"
   fi
+}
+
+if [[ ! -x "$BIN_PATH" ]]; then
+  if ! command -v cc >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+      echo "Installing build-essential (C linker required for Rust build)..."
+      apt-get update -qq
+      apt-get install -y -qq build-essential
+    else
+      echo "error: C linker (cc) not found; install gcc/build-essential and retry" >&2
+      exit 1
+    fi
+  fi
+
+  # Locate cargo across standard (~/.cargo) and custom (~/.local/rust) layouts.
+  RUST_ENV='
+    if [[ -z "${RUSTUP_HOME:-}" && -d "$HOME/.local/rust/rustup" && ! -d "$HOME/.rustup" ]]; then
+      export RUSTUP_HOME="$HOME/.local/rust/rustup"
+    fi
+    if [[ -z "${CARGO_HOME:-}" && -d "$HOME/.local/rust/cargo" && ! -d "$HOME/.cargo" ]]; then
+      export CARGO_HOME="$HOME/.local/rust/cargo"
+    fi
+    export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/.local/rust/cargo/bin:$HOME/.cargo/bin:$PATH"
+  '
+
+  if ! run_as_build_user "$RUST_ENV command -v cargo >/dev/null 2>&1"; then
+    if ! command -v curl >/dev/null 2>&1; then
+      if command -v apt-get >/dev/null 2>&1; then
+        echo "Installing curl (needed to bootstrap rustup)..."
+        apt-get update -qq
+        apt-get install -y -qq curl ca-certificates
+      else
+        echo "error: cargo not found and curl is unavailable; install Rust (>= 1.75) from https://rustup.rs and retry" >&2
+        exit 1
+      fi
+    fi
+    echo "Rust (cargo) not found; installing minimal toolchain via rustup for $BUILD_USER..."
+    run_as_build_user "$RUST_ENV curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
+  fi
+
+  echo "Building sparkgov (--release) as $BUILD_USER..."
+  run_as_build_user "$RUST_ENV cd $(printf '%q' "$REPO_DIR") && cargo build --release"
 fi
 
 install -m 0755 "$BIN_PATH" /usr/local/bin/sparkgov
